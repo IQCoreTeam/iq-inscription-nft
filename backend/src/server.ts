@@ -16,7 +16,7 @@ import { fetchRegistry, isMinted, royaltyBps } from "./program.ts";
 import { verifyItem, verifySingle } from "./verifier.ts";
 import { coSignRegisterItem, coSignRegisterSingle } from "./cosigner.ts";
 import { buildMetadata } from "./metadata.ts";
-import { validateItemIndices, stageCollection, uploadItems, finishStage, buildDeploy, recordCollection, deployFee, buildCollectionJson, imgUrl, type DeploySpec, type StageItem, type ManifestItem, type Staged } from "./creator.ts";
+import { validateItemIndices, stageCollection, uploadItems, finishStage, buildDeploy, recordCollection, deployCharge, buildCollectionJson, imgUrl, type DeploySpec, type StageItem, type ManifestItem, type Staged } from "./creator.ts";
 import { isAllowedCurrency, isSol, currencyList, currencyInfo, refreshCurrencies } from "./currencies.ts";
 import { countryOf, stockAllowed } from "./geo.ts";
 import { reconcile, type ReconcileReport } from "./reconciler.ts";
@@ -269,9 +269,20 @@ app.post("/single/mint", async (c) => {
 // the last /creator/stage/batch followed by /creator/stage/finish). While a
 // batched collection is still uploading, `acc` accumulates its ManifestItems and
 // `items` accumulates the light (bytes-dropped) StageItems for recordCollection.
-type Staging = { spec: DeploySpec; items: StageItem[]; staged?: Staged; acc?: ManifestItem[]; creator: string; collection?: string; registry?: string; manifestSig?: string; metaSig?: string; logoSig?: string; bannerSig?: string };
+type Staging = { spec: DeploySpec; items: StageItem[]; staged?: Staged; acc?: ManifestItem[]; uploadLamports?: number; creator: string; collection?: string; registry?: string; manifestSig?: string; metaSig?: string; logoSig?: string; bannerSig?: string };
 const staging = new Map<string, Staging>();
 const nftConn = () => new Connection(config.rpcUrls[0], "confirmed");
+// What the creator's deploy transaction will charge in all: their storage, repaid
+// to the upload wallet, plus the platform's share. The client funds against it.
+const deployTotal = (staged: Staged) => { const c = deployCharge(staged.itemCount, staged.uploadLamports); return c.upload + c.platform; };
+
+// Why an Arweave upload failed, in words a creator can act on. These answer 500,
+// not 502: the proxy in front replaces a 502 from here with its own error page,
+// which hid this message once already.
+const uploadError = (e: unknown) => {
+  const m = e instanceof Error ? e.message : String(e);
+  return /insufficient lamports|custom program error: 0x1\b/.test(m) ? "the storage wallet is out of funds; nothing was charged to you. Please tell the team and try again later." : m.slice(0, 300);
+};
 
 // Validate the collection spec (shared by /creator/stage and /creator/stage/begin).
 function parseSpec(b: any, stocks: boolean): { spec: DeploySpec } | { error: string; code: 400 | 409 } {
@@ -331,10 +342,10 @@ app.post("/creator/stage", async (c) => {
     const staged = await stageCollection(sp.spec, items);
     const id = randomBytes(16).toString("hex");
     staging.set(id, { spec: sp.spec, items: lightItems(items), staged, creator: b.creator });
-    return c.json({ stagingId: id, manifestJson: staged.manifestJson, collectionJson: staged.collectionJson, itemCount: staged.itemCount, deployFeeLamports: deployFee(staged.itemCount), arweaveGateway: config.arweaveGateway });
+    return c.json({ stagingId: id, manifestJson: staged.manifestJson, collectionJson: staged.collectionJson, itemCount: staged.itemCount, deployFeeLamports: deployTotal(staged), arweaveGateway: config.arweaveGateway });
   } catch (e) {
     console.error("[creator/stage]", e);
-    return c.json({ error: "stage failed: " + (e instanceof Error ? e.message : String(e)) }, 502);
+    return c.json({ error: "stage failed: " + uploadError(e) }, 500);
   }
 });
 
@@ -346,7 +357,7 @@ app.post("/creator/stage/begin", async (c) => {
   const sp = parseSpec(b, stockAllowed(c));
   if ("error" in sp) return c.json({ error: sp.error }, sp.code);
   const id = randomBytes(16).toString("hex");
-  staging.set(id, { spec: sp.spec, items: [], acc: [], creator: b.creator });
+  staging.set(id, { spec: sp.spec, items: [], acc: [], uploadLamports: 0, creator: b.creator });
   return c.json({ stagingId: id });
 });
 
@@ -358,13 +369,14 @@ app.post("/creator/stage/batch", async (c) => {
   if (items.length === 0) return c.json({ error: "no items in batch" }, 400);
   for (const it of items) if (Buffer.byteLength(it.name) > 80) return c.json({ error: `name over 80 bytes at item ${it.index}` }, 400);
   try {
-    const rows = await uploadItems(items);
+    const { rows, uploadLamports } = await uploadItems(items);
     s.acc.push(...rows);
+    s.uploadLamports = (s.uploadLamports ?? 0) + uploadLamports;
     s.items.push(...lightItems(items));
     return c.json({ received: s.acc.length });
   } catch (e) {
     console.error("[creator/stage/batch]", e);
-    return c.json({ error: "batch upload failed: " + (e instanceof Error ? e.message : String(e)) }, 502);
+    return c.json({ error: "batch upload failed: " + uploadError(e) }, 500);
   }
 });
 
@@ -374,11 +386,11 @@ app.post("/creator/stage/finish", async (c) => {
   if (!s || !s.acc) return c.json({ error: "unknown or already-finished stagingId" }, 404);
   if (s.acc.length === 0) return c.json({ error: "no items uploaded" }, 400);
   let staged: Staged;
-  try { staged = finishStage(s.spec, s.acc); } // validates the full index set
+  try { staged = finishStage(s.spec, s.acc, s.uploadLamports ?? 0); } // validates the full index set
   catch (e) { return c.json({ error: (e as Error).message }, 400); }
   s.staged = staged;
   s.acc = undefined; // staging is finished; the deploy flow reads s.staged from here on
-  return c.json({ manifestJson: staged.manifestJson, collectionJson: staged.collectionJson, itemCount: staged.itemCount, deployFeeLamports: deployFee(staged.itemCount), arweaveGateway: config.arweaveGateway });
+  return c.json({ manifestJson: staged.manifestJson, collectionJson: staged.collectionJson, itemCount: staged.itemCount, deployFeeLamports: deployTotal(staged), arweaveGateway: config.arweaveGateway });
 });
 
 app.post("/creator/deploy", async (c) => {
@@ -399,7 +411,7 @@ app.post("/creator/deploy", async (c) => {
     const conn = nftConn();
     const { tx, registry } = await buildDeploy({
       connection: conn, creatorPubkey: new PublicKey(b.creator), payerPubkey: new PublicKey(payer), collectionPubkey: new PublicKey(b.collection),
-      spec: s.spec, itemCount: s.staged.itemCount, manifestHash: s.staged.manifestHash, manifestSig, shuffleCommit: s.staged.shuffleCommit, metaSig: b.metaSig,
+      spec: s.spec, itemCount: s.staged.itemCount, uploadLamports: s.staged.uploadLamports, manifestHash: s.staged.manifestHash, manifestSig, shuffleCommit: s.staged.shuffleCommit, metaSig: b.metaSig,
     });
     s.collection = b.collection; s.registry = registry.toBase58(); s.manifestSig = manifestSig; s.metaSig = b.metaSig;
     const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
@@ -408,7 +420,7 @@ app.post("/creator/deploy", async (c) => {
     return c.json({ transaction: tx.serialize({ requireAllSignatures: false, verifySignatures: false }).toString("base64"), lastValidBlockHeight, registry: registry.toBase58() });
   } catch (e) {
     console.error("[creator/deploy]", e);
-    return c.json({ error: "deploy build failed: " + (e instanceof Error ? e.message : String(e)) }, 502);
+    return c.json({ error: "deploy build failed: " + (e instanceof Error ? e.message : String(e)) }, 500);
   }
 });
 

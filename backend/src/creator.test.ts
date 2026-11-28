@@ -88,3 +88,39 @@ test("collections list by latest activity, launch or mint", () => {
     db.run("DELETE FROM item"); db.run("DELETE FROM collection");
   }
 });
+
+test("a deploy repays its storage to the upload wallet and the rest of the fee to the treasury", async () => {
+  const { SystemProgram, SystemInstruction } = await import("@solana/web3.js");
+  const { config } = await import("./config.ts");
+  const { buildDeploy, deployCharge, deployFee } = await import("./creator.ts");
+  const { PLATFORM_TREASURY } = await import("./program.ts");
+  const upload = Keypair.generate();
+  const keyPath = join(dir, "upload.json");
+  writeFileSync(keyPath, JSON.stringify(Array.from(upload.secretKey)));
+  const before = config.arweaveKeypairPath;
+  config.arweaveKeypairPath = keyPath;
+  try {
+    // 100 items: fee 0.01 + 100 * 0.0003 = 0.04 SOL. Storage 1,000,000 lamports + 10%.
+    expect(deployCharge(100, 1_000_000)).toEqual({ upload: 1_100_000, platform: deployFee(100) - 1_100_000 });
+    // Storage that costs more than the fee: the creator pays the storage, the platform nothing.
+    expect(deployCharge(1, 50_000_000)).toEqual({ upload: 55_000_000, platform: 0 });
+    expect(deployCharge(0, 0)).toEqual({ upload: 0, platform: deployFee(0) });
+
+    const payer = Keypair.generate().publicKey;
+    const transfers = async (uploadLamports: number) => {
+      const { tx } = await buildDeploy({
+        connection: { rpcEndpoint: "http://127.0.0.1:1" } as any, creatorPubkey: Keypair.generate().publicKey, payerPubkey: payer,
+        collectionPubkey: Keypair.generate().publicKey, spec: { ...spec, slug: "split" }, itemCount: 100, uploadLamports,
+        manifestHash: "00".repeat(32), manifestSig: "", shuffleCommit: "00".repeat(32), metaSig: "5".repeat(88),
+      });
+      return tx.instructions.filter((ix) => ix.programId.equals(SystemProgram.programId) && SystemInstruction.decodeInstructionType(ix) === "Transfer")
+        .map((ix) => { const t = SystemInstruction.decodeTransfer(ix); return [t.fromPubkey.toBase58(), t.toPubkey.toBase58(), Number(t.lamports)]; });
+    };
+    expect(await transfers(1_000_000)).toEqual([
+      [payer.toBase58(), upload.publicKey.toBase58(), 1_100_000],
+      [payer.toBase58(), PLATFORM_TREASURY.toBase58(), deployFee(100) - 1_100_000],
+    ]);
+    // Nothing stored (a single registry): the whole fee is the platform's, as before.
+    expect(await transfers(0)).toEqual([[payer.toBase58(), PLATFORM_TREASURY.toBase58(), deployFee(100)]]);
+  } finally { config.arweaveKeypairPath = before; }
+});

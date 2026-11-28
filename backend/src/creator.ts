@@ -19,7 +19,7 @@ import BN from "bn.js";
 import { config } from "./config.ts";
 import { db, nowSec } from "./db.ts";
 import { program, registryOf, collectionAuthOf, PLATFORM_TREASURY } from "./program.ts";
-import { uploadToArweave } from "./arweave.ts";
+import { uploadToArweave, uploadWallet } from "./arweave.ts";
 import { assetUri } from "./metadata.ts";
 import { isSol } from "./currencies.ts";
 
@@ -29,6 +29,16 @@ const sha256 = (b: Buffer | string) => createHash("sha256").update(b).digest("he
 // paid to the platform treasury inside the deploy tx. Shown to the creator before
 // they sign. itemCount 0 (single registry) still pays the base.
 export const deployFee = (itemCount: number) => config.deployFeeBase + config.deployFeePerItem * itemCount;
+
+// How a deploy's fee is split. The creator repays what their uploads cost
+// straight to the upload wallet (plus 10% for the funding transfers and price
+// movement), and the platform treasury takes the rest of the deploy fee. A
+// collection of very large images can cost more to store than the fee; then the
+// creator pays the storage and the platform takes nothing.
+export function deployCharge(itemCount: number, uploadLamports: number): { upload: number; platform: number } {
+  const upload = uploadLamports + Math.ceil(uploadLamports / 10);
+  return { upload, platform: Math.max(0, deployFee(itemCount) - upload) };
+}
 
 export type DeploySpec = {
   slug: string;
@@ -53,6 +63,7 @@ export type Staged = {
   collectionJson: string; // the creator inscribes this -> metaSig
   manifestItems: ManifestItem[];
   itemCount: number;
+  uploadLamports: number; // what storing the images cost the upload wallet
 };
 
 // The allocator and on-chain bitmap address exactly 1..itemCount.
@@ -86,19 +97,22 @@ async function mapPool<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R>
 // Resolution everywhere is by `index` (manifestItems.find / the DB item table),
 // so the array order here never affects which buyer gets which image; finishStage
 // sorts by index for a stable manifest.
-export async function uploadItems(items: StageItem[]): Promise<ManifestItem[]> {
-  return mapPool(items, 6, async (it) => {
-    const arweave_id = await uploadToArweave(it.bytes, it.mime);
+export async function uploadItems(items: StageItem[]): Promise<{ rows: ManifestItem[]; uploadLamports: number }> {
+  let uploadLamports = 0;
+  const rows = await mapPool(items, 6, async (it) => {
+    const { id, lamports } = await uploadToArweave(it.bytes, it.mime);
+    uploadLamports += lamports;
     const templateJson = JSON.stringify(it.template);
-    return { index: it.index, name: it.name, image_sha256: sha256(it.bytes), image_mime: it.mime, meta_sha256: sha256(templateJson), arweave_id };
+    return { index: it.index, name: it.name, image_sha256: sha256(it.bytes), image_mime: it.mime, meta_sha256: sha256(templateJson), arweave_id: id };
   });
+  return { rows, uploadLamports };
 }
 
 // Build the manifest + collection.json from already-uploaded items. Validates the
 // full index set here, so the batched path (which uploads partial batches before
 // the whole set is known) still rejects a bad set before anything is deployed.
 // The shuffle seed is generated and kept here; only its commit (sha256) is published.
-export function finishStage(spec: DeploySpec, items: ManifestItem[]): Staged {
+export function finishStage(spec: DeploySpec, items: ManifestItem[], uploadLamports: number): Staged {
   validateItemIndices(items);
   const manifestItems = [...items].sort((a, b) => a.index - b.index);
   const seed = randomBytes(32);
@@ -108,7 +122,7 @@ export function finishStage(spec: DeploySpec, items: ManifestItem[]): Staged {
   // logo, and by the CLI). buildCollectionJson rebuilds it when a logo exists.
   const fallbackImage = manifestItems.length ? `${config.arweaveGateway}/${manifestItems[0].arweave_id}` : "";
   const collectionJson = buildCollectionJson(spec, fallbackImage, "");
-  return { seed, shuffleCommit, manifestHash: sha256(manifestJson), manifestJson, collectionJson, manifestItems, itemCount: manifestItems.length };
+  return { seed, shuffleCommit, manifestHash: sha256(manifestJson), manifestJson, collectionJson, manifestItems, itemCount: manifestItems.length, uploadLamports };
 }
 
 // Upload every image to Arweave, build the manifest + collection.json in one
@@ -117,7 +131,8 @@ export function finishStage(spec: DeploySpec, items: ManifestItem[]): Staged {
 // begin/batch/finish endpoints, which call uploadItems + finishStage directly.
 export async function stageCollection(spec: DeploySpec, items: StageItem[]): Promise<Staged> {
   validateItemIndices(items);
-  return finishStage(spec, await uploadItems(items));
+  const { rows, uploadLamports } = await uploadItems(items);
+  return finishStage(spec, rows, uploadLamports);
 }
 
 // The collection metadata JSON (the Core collection's uri points here, so
@@ -161,6 +176,7 @@ export async function buildDeploy(args: {
   collectionPubkey: PublicKey;
   spec: DeploySpec;
   itemCount: number;
+  uploadLamports: number;
   manifestHash: string;
   manifestSig: string; // "" for single
   shuffleCommit: string;
@@ -203,9 +219,11 @@ export async function buildDeploy(args: {
     .instruction();
 
   const tx = new Transaction().add(...createIxs, initIx);
-  // Deploy fee: creator -> platform treasury, atomic with the deploy (no extra signature).
-  const fee = deployFee(args.itemCount);
-  if (fee > 0) tx.add(SystemProgram.transfer({ fromPubkey: args.payerPubkey, toPubkey: PLATFORM_TREASURY, lamports: fee }));
+  // Deploy fee, atomic with the deploy (no extra signature): the storage the
+  // creator used goes back to the upload wallet, the rest to the platform treasury.
+  const charge = deployCharge(args.itemCount, args.uploadLamports);
+  if (charge.upload > 0) tx.add(SystemProgram.transfer({ fromPubkey: args.payerPubkey, toPubkey: uploadWallet(), lamports: charge.upload }));
+  if (charge.platform > 0) tx.add(SystemProgram.transfer({ fromPubkey: args.payerPubkey, toPubkey: PLATFORM_TREASURY, lamports: charge.platform }));
   return { tx, registry };
 }
 
