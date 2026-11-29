@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair } from "@solana/web3.js";
+import { createHash } from "node:crypto";
 
 // Real SQLite and creator code, isolated from operator keys and databases.
 const dir = mkdtempSync(join(tmpdir(), "nft-creator-test-"));
@@ -70,6 +71,88 @@ test("stage API rejects duplicate and invalid indices with HTTP 400", async () =
   });
   expect(response.status).toBe(200);
   expect((await response.json()).itemCount).toBe(0);
+});
+
+test("creator storage stages verified bytes without a server upload wallet", async () => {
+  const { app } = await import("./server.ts");
+  const { config } = await import("./config.ts");
+  const { deployFee } = await import("./creator.ts");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1uQAAAAASUVORK5CYII=", "base64");
+  const imageSha256 = createHash("sha256").update(png).digest("hex");
+  let reads = 0;
+  let hold: Promise<void> | undefined;
+  let onRead: (() => void) | undefined;
+  const gateway = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      reads++;
+      onRead?.();
+      if (new URL(request.url).pathname === "/" + "B".repeat(43)) return new Response("not indexed", { status: 404 });
+      await hold;
+      return new Response(png);
+    },
+  });
+  const before = {
+    arweaveGateway: config.arweaveGateway,
+    arweaveKeypairPath: config.arweaveKeypairPath,
+    requireCreatorStorage: config.requireCreatorStorage,
+  };
+  Object.assign(config, {
+    arweaveGateway: `http://127.0.0.1:${gateway.port}`,
+    arweaveKeypairPath: join(dir, "must-not-read-this-key.json"),
+    requireCreatorStorage: true,
+  });
+  const creator = Keypair.generate().publicKey.toBase58();
+  const post = (path: string, body: object) => app.request("/creator/stage" + path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  try {
+    expect((await post("", { ...spec, creator, items: [{index: 1}] })).status).toBe(403);
+    expect((await post("/begin", { ...spec, creator })).status).toBe(403);
+    const begun = await post("/begin", { ...spec, creator, storage: "creator", itemCount: 2 });
+    expect(begun.status).toBe(200);
+    const { stagingId } = await begun.json();
+    const ref = { index: 1, name: "Example", arweaveId: "A".repeat(43), imageSha256, mime: "image/png", bytes: png.length, template: { description: "Exact bytes" } };
+    const batch = (items: object[]) => post("/references", { stagingId, items });
+    expect((await post("/batch", { stagingId, items: [{index: 1}] })).status).toBe(403);
+    expect((await batch([{ ...ref, arweaveId: "https://example.com/path" }])).status).toBe(400);
+    expect(reads).toBe(0);
+    expect((await batch([ref, { ...ref, index: 2, arweaveId: "B".repeat(43) }])).status).toBe(503);
+    expect((await post("/finish", { stagingId })).status).toBe(409);
+    expect((await batch([{ ...ref, imageSha256: "0".repeat(64) }])).status).toBe(400);
+    expect((await batch([{ ...ref, bytes: png.length - 1 }])).status).toBe(400);
+    expect((await batch([{ ...ref, mime: "image/webp" }])).status).toBe(400);
+
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    onRead = started.resolve;
+    hold = promise;
+    try {
+      const first = batch([ref]);
+      await started.promise;
+      expect((await batch([ref])).status).toBe(503);
+      expect((await post("/finish", { stagingId })).status).toBe(409);
+      resolve();
+      expect(await (await first).json()).toEqual({ received: 1 });
+    } finally {
+      resolve();
+    }
+    const acceptedReads = reads;
+    expect(await (await batch([ref])).json()).toEqual({ received: 1 });
+    expect((await batch([{ ...ref, name: "Changed" }])).status).toBe(409);
+    expect(reads).toBe(acceptedReads);
+    expect(await (await batch([{ ...ref, index: 2, name: "Second" }])).json()).toEqual({ received: 2 });
+    const finished = await post("/finish", { stagingId });
+    expect(finished.status).toBe(200);
+    const result = await finished.json();
+    expect(result.deployFeeLamports).toBe(deployFee(2));
+    expect(JSON.parse(result.manifestJson).items.map((row: { image_sha256: string }) => row.image_sha256)).toEqual([imageSha256, imageSha256]);
+    expect(await (await post("/finish", { stagingId })).json()).toEqual(result);
+    expect((await batch([ref])).status).toBe(404);
+  } finally {
+    Object.assign(config, before);
+    await gateway.stop(true);
+  }
 });
 
 // A fresh launch is activity too: it must not sink below every collection that

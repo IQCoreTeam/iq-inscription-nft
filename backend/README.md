@@ -137,6 +137,18 @@ flowchart LR
 
 The collection and its registry are created in one transaction so nobody can initialize a registry for a fresh collection in between (`initialize_registry` is permissionless by design).
 
+### Creator-funded staging
+
+The creator's client quotes and pays Irys directly, then saves the storage ID, exact byte length, SHA-256, image MIME type, and metadata template for each edition. Keep those records until deployment. If Studio restarts during staging, start a fresh session and submit the same references again. Previously stored bytes can be reused when their hashes match the approved source files.
+
+1. Send the collection spec and creator public key to `POST /creator/stage/begin` with `storage: "creator"` and `itemCount`.
+2. Send `{ stagingId, items }` to `POST /creator/stage/references`. Each item has `index`, `name`, `arweaveId`, `imageSha256`, `mime`, `bytes` (an integer byte count), and `template`. Send up to 16 consecutive indices per batch and wait for the acknowledgment before sending the next. A lost acknowledgment can be retried with the same batch. If the gateway has yet to index a file, retry with its existing storage ID.
+3. Call `POST /creator/stage/finish` after all items are verified. Use the returned manifest, collection JSON, and deploy fee with the regular creator deploy flow.
+
+The API streams each item from the configured gateway and checks the decoded byte length, SHA-256, and image signature. It only accepts storage IDs and refuses redirects. A failed batch adds zero items. Storage fees are paid in the creator's client. The deploy transaction routes the configured platform fee to the treasury, with zero storage reimbursement for this path.
+
+Enable `REQUIRE_CREATOR_STORAGE=true` after the Studio client supports this flow. It disables sponsored image uploads through both HTTP staging routes, while zero-image single registries still work. Configure request limits at the edge for public creator endpoints. Sessions remain in memory and creator-funded sessions expire after a day of inactivity. Keep `ARWEAVE_KEYPAIR` out of the API process once sponsored uploads are disabled. The separate operator CLI can still use its own uploader configuration.
+
 ## HTTP API
 
 | Route | Input | What it checks | Output |
@@ -180,7 +192,8 @@ A `503 verification unavailable, retry` from `/mint` or `/single/mint` is not a 
 | `CORS_ORIGIN` | * | the site origin in production |
 | `STOCK_ENABLED` | false | master switch for stock-token currencies (mint and trade). SOL is never gated |
 | `STOCK_BLOCKED_COUNTRIES` | US,CU,IR,KP,SY | ISO alpha-2 list that never sees stock currencies. Read from Cloudflare's `CF-IPCountry`; on mainnet a request with no country is refused, so stocks stay off until the host is proxied through Cloudflare and the reverse proxy drops that header from any other peer |
-| `ARWEAVE_KEYPAIR` | | SOL keypair that pays Irys uploads (deploy-collection only) |
+| `ARWEAVE_KEYPAIR` | | SOL keypair for sponsored Irys uploads and the operator CLI |
+| `REQUIRE_CREATOR_STORAGE` | false | Require verified, creator-paid storage references for API collection images |
 | `IRYS_DEVNET` | true | Irys devnet node |
 | `ARWEAVE_GATEWAY` | https://gateway.irys.xyz | where `arweave_id` resolves (devnet: https://devnet.irys.xyz) |
 
