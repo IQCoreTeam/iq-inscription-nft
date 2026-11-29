@@ -4,6 +4,7 @@
 
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
+import { bodyLimit } from "hono/body-limit";
 import { createHash, randomBytes } from "node:crypto";
 import { PublicKey, Connection } from "@solana/web3.js";
 import { config } from "./config.ts";
@@ -24,6 +25,7 @@ import { reap } from "./reaper.ts";
 import { startTensorPoller, recentSales, activeListings, recentListings, marketSummary, tensorDiag } from "./tensor.ts";
 import { buildListTx, buildBuyTx, buildDelistTx } from "./tensor-trade.ts";
 import { poolStats } from "./rpcpool.ts";
+import { manifestReference, parseStorageReferences, StorageReferenceError, verifyStorageReference } from "./creator-storage.ts";
 
 export const app = new Hono();
 app.use(
@@ -269,12 +271,31 @@ app.post("/single/mint", async (c) => {
 // the last /creator/stage/batch followed by /creator/stage/finish). While a
 // batched collection is still uploading, `acc` accumulates its ManifestItems and
 // `items` accumulates the light (bytes-dropped) StageItems for recordCollection.
-type Staging = { spec: DeploySpec; items: StageItem[]; staged?: Staged; acc?: ManifestItem[]; uploadLamports?: number; creator: string; collection?: string; registry?: string; manifestSig?: string; metaSig?: string; logoSig?: string; bannerSig?: string };
+type Staging = { spec: DeploySpec; items: StageItem[]; staged?: Staged; acc?: ManifestItem[]; uploadLamports?: number; creator: string; collection?: string; registry?: string; manifestSig?: string; metaSig?: string; logoSig?: string; bannerSig?: string; creatorStorage?: { count: number; expires: number; busy: boolean } };
 const staging = new Map<string, Staging>();
+const CREATOR_STAGE_IDLE_MS = 24 * 60 * 60 * 1000;
+let activeStorageBatches = 0;
+function findStaging(id: unknown): Staging | undefined {
+  if (typeof id !== "string") return;
+  const session = staging.get(id);
+  const storage = session?.creatorStorage;
+  if (storage && !storage.busy && storage.expires <= Date.now()) {
+    staging.delete(id);
+    return;
+  }
+  return session;
+}
 const nftConn = () => new Connection(config.rpcUrls[0], "confirmed");
 // What the creator's deploy transaction will charge in all: their storage, repaid
 // to the upload wallet, plus the platform's share. The client funds against it.
 const deployTotal = (staged: Staged) => { const c = deployCharge(staged.itemCount, staged.uploadLamports); return c.upload + c.platform; };
+const stagedResult = (stage: Staged) => ({
+  manifestJson: stage.manifestJson,
+  collectionJson: stage.collectionJson,
+  itemCount: stage.itemCount,
+  deployFeeLamports: deployTotal(stage),
+  arweaveGateway: config.arweaveGateway,
+});
 
 // Why an Arweave upload failed, in words a creator can act on. These answer 500,
 // not 502: the proxy in front replaces a 502 from here with its own error page,
@@ -337,12 +358,13 @@ app.post("/creator/stage", async (c) => {
   catch (e) { return c.json({ error: (e as Error).message }, 400); }
   for (const it of items) if (Buffer.byteLength(it.name) > 80) return c.json({ error: `name over 80 bytes at item ${it.index}` }, 400);
   if (!b.single && items.length === 0) return c.json({ error: "no items (or pass single:true)" }, 400);
+  if (items.length && config.requireCreatorStorage) return c.json({ error: "upload with your wallet and submit storage references" }, 403);
 
   try {
     const staged = await stageCollection(sp.spec, items);
     const id = randomBytes(16).toString("hex");
     staging.set(id, { spec: sp.spec, items: lightItems(items), staged, creator: b.creator });
-    return c.json({ stagingId: id, manifestJson: staged.manifestJson, collectionJson: staged.collectionJson, itemCount: staged.itemCount, deployFeeLamports: deployTotal(staged), arweaveGateway: config.arweaveGateway });
+    return c.json({ stagingId: id, ...stagedResult(staged) });
   } catch (e) {
     console.error("[creator/stage]", e);
     return c.json({ error: "stage failed: " + uploadError(e) }, 500);
@@ -356,15 +378,33 @@ app.post("/creator/stage/begin", async (c) => {
   const b = await c.req.json().catch(() => ({} as any));
   const sp = parseSpec(b, stockAllowed(c));
   if ("error" in sp) return c.json({ error: sp.error }, sp.code);
+  if (b.storage !== undefined && b.storage !== "creator") return c.json({ error: "unknown storage mode" }, 400);
+  const creatorPaid = b.storage === "creator";
+  if (!creatorPaid && config.requireCreatorStorage) return c.json({ error: "creator-funded storage is required" }, 403);
+  if (creatorPaid && (!Number.isInteger(b.itemCount) || b.itemCount < 1 || b.itemCount > 10_000)) {
+    return c.json({ error: "itemCount must be between 1 and 10000" }, 400);
+  }
   const id = randomBytes(16).toString("hex");
-  staging.set(id, { spec: sp.spec, items: [], acc: [], uploadLamports: 0, creator: b.creator });
+  if (creatorPaid) {
+    let active = 0;
+    for (const [key, session] of staging) {
+      const storage = session.creatorStorage;
+      if (!storage) continue;
+      if (!storage.busy && storage.expires <= Date.now()) staging.delete(key);
+      else active++;
+    }
+    if (active >= 64) return c.json({ error: "staging at capacity, try again later" }, 503);
+  }
+  const creatorStorage = creatorPaid ? { count: b.itemCount, expires: Date.now() + CREATOR_STAGE_IDLE_MS, busy: false } : undefined;
+  staging.set(id, { spec: sp.spec, items: [], acc: [], uploadLamports: 0, creator: b.creator, creatorStorage });
   return c.json({ stagingId: id });
 });
 
 app.post("/creator/stage/batch", async (c) => {
   const b = await c.req.json().catch(() => ({} as any));
-  const s = typeof b.stagingId === "string" ? staging.get(b.stagingId) : undefined;
+  const s = findStaging(b.stagingId);
   if (!s || !s.acc) return c.json({ error: "unknown stagingId (begin first; a finished staging cannot take more)" }, 404);
+  if (s.creatorStorage || config.requireCreatorStorage) return c.json({ error: "submit creator-funded storage references" }, 403);
   const items = toStageItems(b.items, s.spec.name, s.acc.length);
   if (items.length === 0) return c.json({ error: "no items in batch" }, 400);
   for (const it of items) if (Buffer.byteLength(it.name) > 80) return c.json({ error: `name over 80 bytes at item ${it.index}` }, 400);
@@ -380,22 +420,72 @@ app.post("/creator/stage/batch", async (c) => {
   }
 });
 
+app.post("/creator/stage/references", bodyLimit({ maxSize: 64 * 1024 }), async (c) => {
+  const b = await c.req.json().catch(() => null);
+  const s = findStaging(b?.stagingId);
+  const storage = s?.creatorStorage;
+  if (!s?.acc || !storage || storage.expires <= Date.now()) {
+    return c.json({ error: "unknown, expired or finished creator storage session" }, 404);
+  }
+  if (storage.busy || activeStorageBatches >= 4) return c.json({ error: "storage verification busy, retry this batch" }, 503);
+  const first = b.items?.[0]?.index;
+  if (!Number.isInteger(first) || first < 1 || first > s.acc.length + 1) {
+    return c.json({ error: "start at the next item index or replay a complete accepted batch" }, 400);
+  }
+  try {
+    const refs = parseStorageReferences(b.items, first);
+    const rows = refs.map(manifestReference);
+    const last = rows.at(-1)!.index;
+    if (last > storage.count) return c.json({ error: "batch exceeds the declared item count" }, 400);
+    if (first <= s.acc.length) {
+      const previous = s.acc.slice(first - 1, last);
+      if (JSON.stringify(rows) !== JSON.stringify(previous)) return c.json({ error: "batch conflicts with accepted references" }, 409);
+      return c.json({ received: s.acc.length });
+    }
+    storage.busy = true;
+    activeStorageBatches++;
+    try {
+      const items: StageItem[] = [];
+      const deadline = AbortSignal.timeout(30_000);
+      for (const ref of refs) items.push(await verifyStorageReference(ref, deadline));
+      s.acc.push(...rows);
+      s.items.push(...items);
+      storage.expires = Date.now() + CREATOR_STAGE_IDLE_MS;
+      return c.json({ received: s.acc.length });
+    } finally {
+      storage.busy = false;
+      activeStorageBatches--;
+    }
+  } catch (error) {
+    if (error instanceof StorageReferenceError) return c.json({ error: error.message }, error.status);
+    console.error("[creator/stage/references]", error);
+    return c.json({ error: "storage verification failed" }, 500);
+  }
+});
+
 app.post("/creator/stage/finish", async (c) => {
   const b = await c.req.json().catch(() => ({} as any));
-  const s = typeof b.stagingId === "string" ? staging.get(b.stagingId) : undefined;
+  const s = findStaging(b.stagingId);
+  if (s?.creatorStorage && s.staged) return c.json(stagedResult(s.staged));
   if (!s || !s.acc) return c.json({ error: "unknown or already-finished stagingId" }, 404);
+  if (s.creatorStorage) {
+    if (s.creatorStorage.busy || s.acc.length !== s.creatorStorage.count) {
+      return c.json({ error: "finish requires every declared item to be verified" }, 409);
+    }
+    s.creatorStorage.expires = Date.now() + CREATOR_STAGE_IDLE_MS;
+  }
   if (s.acc.length === 0) return c.json({ error: "no items uploaded" }, 400);
   let staged: Staged;
   try { staged = finishStage(s.spec, s.acc, s.uploadLamports ?? 0); } // validates the full index set
   catch (e) { return c.json({ error: (e as Error).message }, 400); }
   s.staged = staged;
   s.acc = undefined; // staging is finished; the deploy flow reads s.staged from here on
-  return c.json({ manifestJson: staged.manifestJson, collectionJson: staged.collectionJson, itemCount: staged.itemCount, deployFeeLamports: deployTotal(staged), arweaveGateway: config.arweaveGateway });
+  return c.json(stagedResult(staged));
 });
 
 app.post("/creator/deploy", async (c) => {
   const b = await c.req.json().catch(() => ({} as any));
-  const s = typeof b.stagingId === "string" ? staging.get(b.stagingId) : undefined;
+  const s = findStaging(b.stagingId);
   if (!s) return c.json({ error: "unknown or expired stagingId" }, 404);
   // Staging may have begun elsewhere; the transaction is only built for a caller
   // who may use the currency now.
@@ -430,7 +520,7 @@ app.post("/creator/deploy", async (c) => {
 // sigs it falls back to the first-item image (same as stage).
 app.post("/creator/collection-json", async (c) => {
   const b = await c.req.json().catch(() => ({} as any));
-  const s = typeof b.stagingId === "string" ? staging.get(b.stagingId) : undefined;
+  const s = findStaging(b.stagingId);
   if (!s || !s.staged) return c.json({ error: "unknown or unfinished stagingId" }, 404);
   const logoSig = isSig(b.logoSig) ? b.logoSig : undefined;
   const bannerSig = isSig(b.bannerSig) ? b.bannerSig : undefined;
@@ -443,7 +533,7 @@ app.post("/creator/collection-json", async (c) => {
 
 app.post("/creator/finalize", async (c) => {
   const b = await c.req.json().catch(() => ({} as any));
-  const s = typeof b.stagingId === "string" ? staging.get(b.stagingId) : undefined;
+  const s = findStaging(b.stagingId);
   if (!s || !s.staged || !s.collection || !s.registry) return c.json({ error: "nothing to finalize for this stagingId" }, 404);
   if (getCollection(s.spec.slug)) { staging.delete(b.stagingId); return c.json({ ok: true, slug: s.spec.slug, already: true }); }
   // Record only once the registry actually exists on chain (the deploy tx landed).

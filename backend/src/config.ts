@@ -87,6 +87,7 @@ export const config = {
   // Permanent image storage on Arweave via Irys, paid in SOL by the creator's
   // deploy flow (deploy-collection) or an ops key. Optional for the API process.
   arweaveKeypairPath: process.env.ARWEAVE_KEYPAIR ? repoPath(process.env.ARWEAVE_KEYPAIR) : "",
+  requireCreatorStorage: env("REQUIRE_CREATOR_STORAGE", "false") === "true",
   // Irys bundler mode + image-bytes gateway, both from the preset (devnet vs mainnet).
   irysDevnet: net.irysDevnet,
   arweaveGateway: net.arweaveGateway,
