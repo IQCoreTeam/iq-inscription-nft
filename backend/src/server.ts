@@ -397,7 +397,7 @@ app.post("/creator/stage/begin", async (c) => {
   }
   const creatorStorage = creatorPaid ? { count: b.itemCount, expires: Date.now() + CREATOR_STAGE_IDLE_MS, busy: false } : undefined;
   staging.set(id, { spec: sp.spec, items: [], acc: [], uploadLamports: 0, creator: b.creator, creatorStorage });
-  return c.json({ stagingId: id });
+  return c.json({ stagingId: id, ...(creatorPaid ? { storage: "creator" } : {}) });
 });
 
 app.post("/creator/stage/batch", async (c) => {
