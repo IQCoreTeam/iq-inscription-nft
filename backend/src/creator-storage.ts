@@ -31,7 +31,7 @@ export function parseStorageReferences(raw: unknown, firstIndex: number): Refere
       throw new StorageReferenceError("storage reference indices must be consecutive");
     }
     if (typeof name !== "string" || !name || Buffer.byteLength(name) > 80 ||
-        typeof arweaveId !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(arweaveId) ||
+        typeof arweaveId !== "string" || !/^(?:[A-Za-z0-9_-]{43}|[1-9A-HJ-NP-Za-km-z]{32,44})$/.test(arweaveId) ||
         typeof imageSha256 !== "string" || !/^[a-f0-9]{64}$/.test(imageSha256) ||
         !["image/png", "image/jpeg", "image/webp"].includes(mime) ||
         !Number.isInteger(bytes) || bytes < 12 || bytes > MAX_IMAGE_BYTES ||
@@ -54,11 +54,25 @@ export function manifestReference(ref: Reference): ManifestItem {
 }
 
 export async function verifyStorageReference(ref: Reference, signal: AbortSignal): Promise<StageItem> {
+  const gateway = `${config.arweaveGateway}/${ref.arweaveId}`;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
   let response: Response;
   try {
-    response = await fetch(`${config.arweaveGateway}/${ref.arweaveId}`, {
-      redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-    });
+    response = await fetch(gateway, { redirect: "manual", signal: deadline });
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("location");
+      await response.body?.cancel();
+      if (!location) throw new Error("missing storage redirect location");
+      const target = new URL(location, gateway);
+      const network = config.irysDevnet ? "devnet" : "mainnet";
+      const host = new RegExp(`^[a-z2-7]{52}\\.${network}-1\\.datasprite-cdn\\.com$`);
+      if (target.protocol !== "https:" || target.port || target.username || target.password ||
+          !host.test(target.hostname) || target.pathname !== `/${ref.arweaveId}/` ||
+          target.search || target.hash) {
+        throw new Error("unexpected storage redirect");
+      }
+      response = await fetch(target, { redirect: "error", signal: deadline });
+    }
   } catch {
     throw new StorageReferenceError("storage gateway unavailable, retry this batch", 503);
   }
