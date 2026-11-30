@@ -112,7 +112,7 @@ test("creator storage stages verified bytes without a server upload wallet", asy
     const begun = await post("/begin", { ...spec, creator, storage: "creator", itemCount: 2 });
     expect(begun.status).toBe(200);
     const { stagingId } = await begun.json();
-    const ref = { index: 1, name: "Example", arweaveId: "A".repeat(43), imageSha256, mime: "image/png", bytes: png.length, template: { description: "Exact bytes" } };
+    const ref = { index: 1, name: "Example", arweaveId: "F63K5osak8kuCSci3TVom2NyV1KSWMzbiPVa9VsHV9nb", imageSha256, mime: "image/png", bytes: png.length, template: { description: "Exact bytes" } };
     const batch = (items: object[]) => post("/references", { stagingId, items });
     expect((await post("/batch", { stagingId, items: [{index: 1}] })).status).toBe(403);
     expect((await batch([{ ...ref, arweaveId: "https://example.com/path" }])).status).toBe(400);
@@ -157,6 +157,35 @@ test("creator storage stages verified bytes without a server upload wallet", asy
 
 // A fresh launch is activity too: it must not sink below every collection that
 // ever had a mint, or creators cannot find what they just deployed.
+test("accepts only the configured Irys CDN location for the requested image", async () => {
+  const { parseStorageReferences, verifyStorageReference } = await import("./creator-storage.ts");
+  const { config } = await import("./config.ts");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1uQAAAAASUVORK5CYII=", "base64");
+  const id = "F63K5osak8kuCSci3TVom2NyV1KSWMzbiPVa9VsHV9nb";
+  const [ref] = parseStorageReferences([{
+    index: 1, name: "Example", arweaveId: id, imageSha256: createHash("sha256").update(png).digest("hex"),
+    mime: "image/png", bytes: png.length, template: {},
+  }], 1);
+  const cdn = "https://" + "a".repeat(52) + "." + (config.irysDevnet ? "devnet" : "mainnet") + "-1.datasprite-cdn.com/";
+  const originalFetch = globalThis.fetch;
+  let location = cdn + id + "/";
+  let calls: string[] = [];
+  try {
+    globalThis.fetch = Object.assign(async (input: URL | Request | string) => {
+      calls.push(String(input));
+      return calls.length === 1 ? Response.redirect(location, 307) : new Response(png);
+    }, { preconnect: originalFetch.preconnect });
+    expect((await verifyStorageReference(ref!, new AbortController().signal)).index).toBe(1);
+    expect(calls).toEqual([config.arweaveGateway + "/" + id, location]);
+    location = cdn + "different-id/";
+    calls = [];
+    await expect(verifyStorageReference(ref!, new AbortController().signal)).rejects.toThrow("storage gateway unavailable");
+    expect(calls).toHaveLength(1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("collections list by latest activity, launch or mint", () => {
   const record = (slug: string, createdAt: number, lastMintAt: number) => {
     recordCollection({ ...args([1]), spec: { ...spec, slug } });
