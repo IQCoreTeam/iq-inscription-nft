@@ -1,3 +1,4 @@
+import { utils } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import type { ManifestItem, StageItem } from "./creator.ts";
 import { config } from "./config.ts";
@@ -66,8 +67,13 @@ export async function verifyStorageReference(ref: Reference, signal: AbortSignal
       const target = new URL(location, gateway);
       const network = config.irysDevnet ? "devnet" : "mainnet";
       const host = new RegExp(`^[a-z2-7]{52}\\.${network}-1\\.datasprite-cdn\\.com$`);
+      // Irys serves a base64url request from a base58 path for the same digest.
+      const digest = Buffer.from(ref.arweaveId, "base64url");
+      const canonical = digest.length === 32 && digest.toString("base64url") === ref.arweaveId;
+      const matchesId = target.pathname === `/${ref.arweaveId}/` ||
+        (canonical && target.pathname === `/${utils.bytes.bs58.encode(digest)}/`);
       if (target.protocol !== "https:" || target.port || target.username || target.password ||
-          !host.test(target.hostname) || target.pathname !== `/${ref.arweaveId}/` ||
+          !host.test(target.hostname) || !matchesId ||
           target.search || target.hash) {
         throw new Error("unexpected storage redirect");
       }

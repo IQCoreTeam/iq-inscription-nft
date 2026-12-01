@@ -177,9 +177,14 @@ test("accepts only the configured Irys CDN location for the requested image", as
     }, { preconnect: originalFetch.preconnect });
     expect((await verifyStorageReference(ref!, new AbortController().signal)).index).toBe(1);
     expect(calls).toEqual([config.arweaveGateway + "/" + id, location]);
-    location = cdn + "different-id/";
+    const { utils } = await import("@coral-xyz/anchor");
+    const alias = Buffer.from(utils.bytes.bs58.decode(id)).toString("base64url");
     calls = [];
-    await expect(verifyStorageReference(ref!, new AbortController().signal)).rejects.toThrow("storage gateway unavailable");
+    expect((await verifyStorageReference({ ...ref!, arweaveId: alias }, new AbortController().signal)).index).toBe(1);
+    expect(calls).toEqual([config.arweaveGateway + "/" + alias, location]);
+    location = cdn + utils.bytes.bs58.encode(Buffer.alloc(32, 7)) + "/";
+    calls = [];
+    await expect(verifyStorageReference({ ...ref!, arweaveId: alias }, new AbortController().signal)).rejects.toThrow("storage gateway unavailable");
     expect(calls).toHaveLength(1);
   } finally {
     globalThis.fetch = originalFetch;
