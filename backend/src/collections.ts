@@ -96,12 +96,13 @@ export async function syncMintPhase(c: CollectionRow): Promise<OnChainPhase | nu
 
 const permutations = new Map<string, number[]>();
 export function permutationOf(c: CollectionRow): number[] {
-  let p = permutations.get(c.slug);
+  const key = JSON.stringify([c.slug, c.sequential, c.shuffle_commit, c.max_supply]);
+  let p = permutations.get(key);
   if (!p) {
     p = c.sequential
       ? Array.from({ length: c.max_supply }, (_, k) => k + 1)
       : derivePermutation(Buffer.from(c.shuffle_seed, "hex"), c.max_supply);
-    permutations.set(c.slug, p);
+    permutations.set(key, p);
   }
   return p;
 }
