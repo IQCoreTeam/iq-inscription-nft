@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { db, nowSec, type CollectionRow } from "./db.ts";
 import { config } from "./config.ts";
-import { getItem, permutationOf } from "./collections.ts";
+import { getCollection, getItem, permutationOf } from "./collections.ts";
 import { withConnection } from "./rpcpool.ts";
 import { fetchRegistry, isMinted } from "./program.ts";
 
@@ -37,7 +37,10 @@ const takeReturned = db.query<{ item_index: number }, [string]>(
   "SELECT item_index FROM returned WHERE slug = ? ORDER BY returned_at LIMIT 1"
 );
 const deleteReturned = db.query("DELETE FROM returned WHERE slug = ? AND item_index = ?");
-const getCursor = db.query<{ cursor: number }, [string]>("SELECT cursor FROM collection WHERE slug = ?");
+const assigned = db.query(
+  `SELECT 1 FROM reservation WHERE slug = ?1 AND item_index = ?2 AND state IN ('reserved','awaiting_submit','confirmed')
+   UNION ALL SELECT 1 FROM slot WHERE slug = ?1 AND item_index = ?2 LIMIT 1`
+);
 const setCursor = db.query("UPDATE collection SET cursor = ?2 WHERE slug = ?1");
 const insertReservation = db.query(
   `INSERT INTO reservation (id, slug, item_index, wallet, burner, deposit_sig, state, created_at, expires_at)
@@ -102,7 +105,6 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
   checkEligibility(c, wallet);
   await checkDeposit(c, burner, depositSig);
 
-  const permutation = permutationOf(c);
   // The registry's minted bitmap is the chain's own sold list: one account read
   // per reservation. An index whose bit is set (the DB was rolled back, or a
   // mint happened around the backend) is held as confirmed so it is never
@@ -128,10 +130,19 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
         index = returned.item_index;
         deleteReturned.run(c.slug, index);
       } else {
-        const cursor = getCursor.get(c.slug)!.cursor;
+        // An admin can switch modes during the RPC await. Read the mode and
+        // cursor from the same SQLite transaction that claims the index.
+        const current = getCollection(c.slug)!;
+        const cursor = current.cursor;
         if (cursor >= c.max_supply) throw new ReserveError(409, "sold out: every item is reserved or minted");
-        index = permutation[cursor];
+        index = permutationOf(current)[cursor];
         setCursor.run(c.slug, cursor + 1);
+      }
+      // A restarted shuffle can revisit a pre-switch assignment. Advance past
+      // it without invalidating an active reservation or counting a mint twice.
+      if (assigned.get(c.slug, index)) {
+        db.run("COMMIT");
+        continue;
       }
       minted = isMinted(bitmap, index);
       // A recovered mint predates this request. Only the usable item consumes its deposit.

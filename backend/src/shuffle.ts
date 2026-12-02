@@ -42,3 +42,11 @@ export function derivePermutation(seed: Buffer, n: number): number[] {
   }
   return a;
 }
+
+// Shared by the wallet client and the API. No transaction or fee is involved.
+export function shuffleMessage(cluster: string, registry: string, expires: number): Uint8Array {
+  return new TextEncoder().encode([
+    "Inscribe NFT: switch remaining mint reservations to shuffled order",
+    `Network: ${cluster}`, `Registry: ${registry}`, `Expires (Unix seconds): ${expires}`,
+  ].join("\n"));
+}
