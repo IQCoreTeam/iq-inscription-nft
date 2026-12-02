@@ -1,10 +1,31 @@
 import { utils } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import type { ManifestItem, StageItem } from "./creator.ts";
-import { config } from "./config.ts";
+import { config, parseIrysCdnSuffixes } from "./config.ts";
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_REFERENCE_BATCH = 16;
+const SANDBOX_LABEL_RE = /^[a-z2-7]{52}$/;
+
+function isAllowedIrysCdnHost(hostname: string, irysDevnet: boolean, suffixes: readonly string[]): boolean {
+  const firstDot = hostname.indexOf(".");
+  if (firstDot === -1) return false;
+  const sandbox = hostname.slice(0, firstDot);
+  const rest = hostname.slice(firstDot + 1);
+  if (!SANDBOX_LABEL_RE.test(sandbox)) return false;
+  const network = irysDevnet ? "devnet" : "mainnet";
+  const otherNetwork = irysDevnet ? "mainnet" : "devnet";
+  if (rest.startsWith(`${otherNetwork}-`)) return false;
+  const networkPrefix = new RegExp(`^${network}-[0-9]+\\.$`);
+  return suffixes.some((suffix) => {
+    if (rest.endsWith(`.${suffix}`) && networkPrefix.test(rest.slice(0, rest.length - suffix.length))) {
+      return true;
+    }
+    // Allow explicit 3+-label host suffixes (e.g. edge-us.rotated-cdn.example)
+    // if Irys rotates away from the <network>-<n> middle-label convention.
+    return suffix.includes(".", suffix.indexOf(".") + 1) && rest === suffix;
+  });
+}
 
 type Reference = {
   index: number;
@@ -65,15 +86,21 @@ export async function verifyStorageReference(ref: Reference, signal: AbortSignal
       await response.body?.cancel();
       if (!location) throw new Error("missing storage redirect location");
       const target = new URL(location, gateway);
-      const network = config.irysDevnet ? "devnet" : "mainnet";
-      const host = new RegExp(`^[a-z2-7]{52}\\.${network}-1\\.datasprite-cdn\\.com$`);
+      const allowedSuffixes = process.env.IRYS_ALLOWED_CDN_SUFFIXES?.trim()
+        ? parseIrysCdnSuffixes(process.env.IRYS_ALLOWED_CDN_SUFFIXES, config.irysAllowedCdnSuffixes)
+        : config.irysAllowedCdnSuffixes;
       // Irys serves a base64url request from a base58 path for the same digest.
       const digest = Buffer.from(ref.arweaveId, "base64url");
       const canonical = digest.length === 32 && digest.toString("base64url") === ref.arweaveId;
+      const canonicalBs58 = canonical ? utils.bytes.bs58.encode(digest) : null;
       const matchesId = target.pathname === `/${ref.arweaveId}/` ||
-        (canonical && target.pathname === `/${utils.bytes.bs58.encode(digest)}/`);
+        target.pathname === `/${ref.arweaveId}` ||
+        (canonicalBs58 !== null && (
+          target.pathname === `/${canonicalBs58}/` ||
+          target.pathname === `/${canonicalBs58}`
+        ));
       if (target.protocol !== "https:" || target.port || target.username || target.password ||
-          !host.test(target.hostname) || !matchesId ||
+          !isAllowedIrysCdnHost(target.hostname, config.irysDevnet, allowedSuffixes) || !matchesId ||
           target.search || target.hash) {
         throw new Error("unexpected storage redirect");
       }

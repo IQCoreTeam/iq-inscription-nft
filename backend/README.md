@@ -194,6 +194,7 @@ A `503 verification unavailable, retry` from `/mint` or `/single/mint` is not a 
 | `STOCK_BLOCKED_COUNTRIES` | US,CU,IR,KP,SY | ISO alpha-2 list that never sees stock currencies. Read from Cloudflare's `CF-IPCountry`; on mainnet a request with no country is refused, so stocks stay off until the host is proxied through Cloudflare and the reverse proxy drops that header from any other peer |
 | `ARWEAVE_KEYPAIR` | | SOL keypair for sponsored Irys uploads and the operator CLI |
 | `REQUIRE_CREATOR_STORAGE` | false | Require verified, creator-paid storage references for API collection images |
+| `IRYS_ALLOWED_CDN_SUFFIXES` | datasprite-cdn.com | Comma-separated CDN host suffixes allowed on Irys sandbox redirects |
 | `IRYS_DEVNET` | true | Irys devnet node |
 | `ARWEAVE_GATEWAY` | https://gateway.irys.xyz | where `arweave_id` resolves (devnet: https://devnet.irys.xyz) |
 
