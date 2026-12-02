@@ -17,7 +17,7 @@ import { verifyItem, verifySingle } from "./verifier.ts";
 import { coSignRegisterItem, coSignRegisterSingle } from "./cosigner.ts";
 import { buildMetadata } from "./metadata.ts";
 import { validateItemIndices, stageCollection, uploadItems, finishStage, buildDeploy, recordCollection, deployCharge, buildCollectionJson, imgUrl, type DeploySpec, type StageItem, type ManifestItem, type Staged } from "./creator.ts";
-import { isAllowedCurrency, isSol, currencyList, currencyInfo, refreshCurrencies } from "./currencies.ts";
+import { isAllowedCurrency, isSol, currencyList, currencyInfo, currencyIcon, refreshCurrencies } from "./currencies.ts";
 import { countryOf, stockAllowed } from "./geo.ts";
 import { reconcile, type ReconcileReport } from "./reconciler.ts";
 import { reap } from "./reaper.ts";
@@ -327,6 +327,12 @@ const lightItems = (items: StageItem[]) => items.map((it) => ({ ...it, bytes: Bu
 // Empty where stock currencies are not offered: the client draws its currency
 // controls from this list alone, so an empty list is the SOL-only site.
 app.get("/creator/currencies", (c) => c.json({ currencies: stockAllowed(c) ? currencyList() : [] }));
+// A listed token's own logo, already checked to be a plain image (currencies.ts).
+app.get("/currency/:mint/icon", (c) => {
+  const icon = currencyIcon(c.req.param("mint"));
+  if (!icon) return c.json({ error: "no icon" }, 404);
+  return c.body(icon.bytes, 200, { "content-type": icon.mime, "x-content-type-options": "nosniff", "cache-control": "public, max-age=86400" });
+});
 
 app.post("/creator/stage", async (c) => {
   const b = await c.req.json().catch(() => ({} as any));
