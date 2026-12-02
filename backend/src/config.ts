@@ -30,6 +30,23 @@ function env(name: string, fallback?: string): string {
   return v;
 }
 
+const DEFAULT_IRYS_CDN_SUFFIXES = ["datasprite-cdn.com"] as const;
+const CDN_SUFFIX_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+// Parse comma-separated multi-label DNS suffixes for Irys sandbox CDN redirects.
+// Single-label TLDs and wildcards are ignored so a bad env value cannot widen redirects.
+export function parseIrysCdnSuffixes(
+  raw: string | undefined,
+  fallback: readonly string[] = DEFAULT_IRYS_CDN_SUFFIXES,
+): string[] {
+  if (!raw?.trim()) return [...fallback];
+  const suffixes = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase().replace(/^\.+|\.+$/g, ""))
+    .filter((s) => CDN_SUFFIX_RE.test(s));
+  return suffixes.length ? suffixes : [...fallback];
+}
+
 function loadKeypair(path: string): Keypair {
   const secret = JSON.parse(readFileSync(repoPath(path), "utf8")) as number[];
   return Keypair.fromSecretKey(Uint8Array.from(secret));
@@ -91,6 +108,9 @@ export const config = {
   // Irys bundler mode + image-bytes gateway, both from the preset (devnet vs mainnet).
   irysDevnet: net.irysDevnet,
   arweaveGateway: net.arweaveGateway,
+  // Allowed CDN host suffixes for Irys per-tx sandbox redirects (Irys docs warn
+  // against hardcoding datasprite-cdn.com because CDN domains rotate).
+  irysAllowedCdnSuffixes: parseIrysCdnSuffixes(process.env.IRYS_ALLOWED_CDN_SUFFIXES),
 
   maxOpenReservationsPerWallet: Number(env("MAX_OPEN_RESERVATIONS_PER_WALLET", "10")),
   reservePerIpPerMinute: Number(env("RESERVE_PER_IP_PER_MINUTE", "10")),
