@@ -76,7 +76,7 @@ async function checkDeposit(c: CollectionRow, burner: string, depositSig: string
   if (!depositSig) throw new ReserveError(400, "depositSig required");
   if ((depositUsed.get(depositSig)?.n ?? 0) > 0) throw new ReserveError(409, "deposit already used");
   const tx = await withConnection(
-    (cn) => cn.getParsedTransaction(depositSig, { maxSupportedTransactionVersion: 0, commitment: "confirmed" }),
+    (cn) => cn.getParsedTransaction(depositSig, { maxSupportedTransactionVersion: 1, commitment: "confirmed" }),
     { retableOnNull: true }
   );
   if (!tx) throw new ReserveError(404, "deposit transaction not found");
