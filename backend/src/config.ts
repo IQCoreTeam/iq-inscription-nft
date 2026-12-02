@@ -46,8 +46,22 @@ const net = networkFor(cluster);
 // keeps an env override; empty/unset falls back to the preset's public default.
 const rpcOverride = (process.env.RPC_URLS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
+function boundedInteger(name: string, fallback: number, minimum: number, maximum: number): number {
+  const value = Number(env(name, String(fallback)));
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`${name} must be an integer between ${minimum} and ${maximum}`);
+  }
+  return value;
+}
+
 export const config = {
   port: Number(env("PORT", "8787")),
+  // Per-walk limits, not mutations of the SDK's process-global presets.
+  verificationReadSpeed: {
+    maxRps: boundedInteger("VERIFY_READ_RPS", 20, 1, 100),
+    maxConcurrency: boundedInteger("VERIFY_READ_CONCURRENCY", 5, 1, 20),
+  },
+  mintHttpIdleSeconds: boundedInteger("MINT_HTTP_IDLE_SECONDS", 240, 10, 240),
   dbPath: repoPath(env("DB_PATH", "backend/.data/nft.sqlite")),
   cluster,
   programId: new PublicKey(idl.address as string),

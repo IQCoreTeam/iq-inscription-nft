@@ -60,7 +60,7 @@ async function readInscription(sig: string, burner: string): Promise<{ data: str
     if (payer !== burner) return { retry: false, reason: `fee payer ${payer} is not the reserving burner ${burner}` };
     let decoded: { metadata: string; data: string | null };
     try {
-      decoded = await reader.readUserInventoryCodeInFromTx(tx);
+      decoded = await reader.readUserInventoryCodeInFromTx(tx, config.verificationReadSpeed);
     } catch (e) {
       if (transient(e) && attempt < delays.length) { await sleep(delays[attempt]); continue; }
       return { retry: transient(e), reason: `SDK could not decode ${sig.slice(0, 8)}: ${e}` };
