@@ -5,7 +5,8 @@
 # Secrets (registrar key, RPC urls, optional Arweave key) are NOT baked in; they
 # are injected at runtime via env and a mounted /app/backend/.data volume. The
 # image holds only public code and the public IDL.
-FROM oven/bun:1.3
+# Pinned Bun 1.4.5+ for hybrid post-quantum TLS (X25519MLKEM768) to upstream RPC/Irys/Tensor APIs.
+FROM oven/bun:1.4.5
 
 WORKDIR /app
 
