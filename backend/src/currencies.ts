@@ -17,7 +17,9 @@ export const ASSOCIATED_TOKEN_PROGRAM = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiq
 export const SOL_SENTINEL = PublicKey.default.toBase58();
 
 // name = the company or fund ("Nvidia"); issuer = who issued the token.
-export type CurrencyInfo = { mint: string; symbol: string; decimals: number; issuer: string; name?: string };
+// icon = this server's path to the token's own logo, set only once the image
+// was fetched and checked (see fetchIcon).
+export type CurrencyInfo = { mint: string; symbol: string; decimals: number; issuer: string; name?: string; icon?: string };
 
 const ISSUER = "Backpack Securities";
 // Offered until the first refresh lands (and if it never does). All Token-2022.
@@ -28,6 +30,38 @@ let list: CurrencyInfo[] = [
 ];
 let byMint = new Map(list.map((c) => [c.mint, c]));
 
+// Token logos, served from this server so a page never loads an image from a
+// host it does not know. The token list names each logo's URL; only the two
+// hosts that publish them are fetched (never an address the list could point at
+// our own network), and only bytes that are a real PNG, JPEG, WebP or GIF under
+// the size cap are kept. Anything else leaves the token without a logo.
+const ICON_HOSTS = new Set(["static.datapi.jup.ag", "backpack.exchange"]);
+const ICON_MAX_BYTES = 512 * 1024;
+const icons = new Map<string, { bytes: Uint8Array; mime: string }>();
+export const currencyIcon = (mint: string) => icons.get(mint);
+
+function imageMime(b: Uint8Array): string | null {
+  const at = (i: number, ...sig: number[]) => sig.every((v, k) => b[i + k] === v);
+  if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
+  if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
+  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return "image/webp";
+  if (at(0, 0x47, 0x49, 0x46, 0x38)) return "image/gif";
+  return null;
+}
+
+async function fetchIcon(mint: string, url: unknown): Promise<void> {
+  if (icons.has(mint) || typeof url !== "string") return;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:" || !ICON_HOSTS.has(u.hostname)) return;
+    const r = await fetch(u, { redirect: "error", signal: AbortSignal.timeout(8000) });
+    if (!r.ok || Number(r.headers.get("content-length") ?? 0) > ICON_MAX_BYTES) return;
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    const mime = imageMime(bytes);
+    if (mime && bytes.length <= ICON_MAX_BYTES) icons.set(mint, { bytes, mime });
+  } catch {}
+}
+
 // Replace the list with the issuer's current stocks: Jupiter's verified tokens
 // tagged as that issuer's stocks, Token-2022 only (the one token program the
 // payment path handles), deepest liquidity first. A failed or empty fetch keeps
@@ -36,10 +70,14 @@ export async function refreshCurrencies(): Promise<number> {
   const r = await fetch("https://lite-api.jup.ag/tokens/v2/tag?query=verified");
   const tokens = (await r.json()) as any[];
   if (!r.ok || !Array.isArray(tokens)) throw new Error("token list unavailable (" + r.status + ")");
-  const next = tokens
+  const picked = tokens
     .filter((t) => Array.isArray(t.tags) && t.tags.includes("backpack") && t.tags.includes("stocks") && t.tokenProgram === TOKEN_2022_PROGRAM.toBase58())
-    .sort((a, b) => (b.liquidity ?? 0) - (a.liquidity ?? 0))
-    .map((t): CurrencyInfo => ({ mint: t.id, symbol: t.symbol, decimals: t.decimals, issuer: ISSUER, name: String(t.name).replace(/ - Backpack Securities$/, "") }));
+    .sort((a, b) => (b.liquidity ?? 0) - (a.liquidity ?? 0));
+  for (let i = 0; i < picked.length; i += 8) await Promise.all(picked.slice(i, i + 8).map((t) => fetchIcon(t.id, t.icon)));
+  const next = picked.map((t): CurrencyInfo => ({
+    mint: t.id, symbol: t.symbol, decimals: t.decimals, issuer: ISSUER, name: String(t.name).replace(/ - Backpack Securities$/, ""),
+    ...(icons.has(t.id) ? { icon: "/currency/" + t.id + "/icon" } : {}),
+  }));
   if (next.length) { list = next; byMint = new Map(next.map((c) => [c.mint, c])); }
   return list.length;
 }

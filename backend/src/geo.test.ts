@@ -100,6 +100,12 @@ test("no country, unknown and Tor are refused on mainnet and allowed off it", as
   config.cluster = "mainnet";
 });
 
+test("a token logo is served only for a token whose image was checked", async () => {
+  const res = await app.request("/currency/" + NVDA + "/icon");
+  expect(res.status).toBe(404); // nothing is fetched in tests, so nothing is offered
+  expect((await get("/creator/currencies", "KR")).body.currencies.every((x: any) => !x.icon)).toBe(true);
+});
+
 test("the master switch off hides stock currencies everywhere", async () => {
   config.stockEnabled = false;
   expect((await get("/health", "KR")).body.stocks).toBe(false);
