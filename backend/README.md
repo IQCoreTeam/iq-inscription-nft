@@ -223,3 +223,15 @@ The program id comes from `../target/idl/iq_inscription_nft.json`. Copy `.env.ex
 | `scripts/deploy-collection.ts` | stand a collection up from a folder (or `--single`) |
 | `scripts/mint-e2e.ts` | the full mint against a running cluster, 12 checks |
 | `scripts/rules-e2e.ts` | its own 6-item collection with a 25 s TTL: allowlist, deposit mistakes, sequential, cancel, touch, expiry through the reaper, a multi-chunk image, per-wallet limit, open-reservation cap, mint window, read routes, the single-NFT route (12 checks) |
+
+### Shuffle the remaining mint reservations
+
+A registry admin can switch a numbered collection from sequential to shuffled allocation once. All instances serving reservations for this database must be running the version with `POST /c/:slug/shuffle`. Run the client with the registry address you intend to update and your local admin keypair:
+
+```sh
+bun backend/scripts/shuffle-remaining.ts --slug <slug> --registry <registry-address> --admin <keypair-file>
+```
+
+The client signs a message valid for four minutes. The server verifies the finalized registry admin and the original shuffle seed commitment. This operation requires no Solana transaction. Inspect `GET /c/:slug` for `sequential: false`. Repeating the request leaves the cursor in place.
+
+Existing mints and outstanding reservations keep their numbers. Subsequent allocations walk the original committed permutation, skipping assigned numbers. Editions returned before the switch rejoin the shuffle. Reservations released afterward follow the usual returned-item policy. When documenting a live switch, distinguish the earlier sequential assignments from the shuffled ones.

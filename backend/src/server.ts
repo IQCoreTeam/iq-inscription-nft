@@ -2,8 +2,11 @@
 // public auditor, and read-only collection views. Holds the registrar key and
 // the RPC pool; neither reaches a browser.
 
+import nacl from "tweetnacl";
+import { shuffleMessage } from "./shuffle.ts";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
+import { bodyLimit } from "hono/body-limit";
 import { createHash, randomBytes } from "node:crypto";
 import { PublicKey, Connection } from "@solana/web3.js";
 import { config } from "./config.ts";
@@ -12,7 +15,7 @@ import { db, nowSec, type CollectionRow } from "./db.ts";
 import { getCollection, getItem, heldBy, listCollections, mintedIndices, publicView } from "./collections.ts";
 import { reserve, ReserveError } from "./allocator.ts";
 import { getReservation, markAwaitingSubmit, markCancelled, markLanded, markRejected, touchReservation } from "./reservations.ts";
-import { fetchRegistry, isMinted, royaltyBps } from "./program.ts";
+import { fetchRegistry, isMinted, registryOf, royaltyBps } from "./program.ts";
 import { verifyItem, verifySingle } from "./verifier.ts";
 import { coSignRegisterItem, coSignRegisterSingle } from "./cosigner.ts";
 import { buildMetadata } from "./metadata.ts";
@@ -124,6 +127,39 @@ app.get("/c/:slug/items", (c) => {
     }),
     total: col.max_supply,
   });
+});
+
+// One-way, idempotent transition. Replaying an authorized message must never
+// rewind a shuffle that has already started.
+app.post("/c/:slug/shuffle", bodyLimit({ maxSize: 2048 }), async (c) => {
+  const col = colFor(c);
+  if (!col) return c.json({ error: "not found" }, 404);
+  if (!col.max_supply) return c.json({ error: "an edition collection is required" }, 400);
+  const { admin, expires, signature } = (await c.req.json().catch(() => null)) ?? {};
+  const now = nowSec();
+  if (!isPubkey(admin) || !Number.isSafeInteger(expires) || expires <= now || expires > now + 300 ||
+      typeof signature !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(signature)) {
+    return c.json({ error: "expected an admin signature expiring within five minutes" }, 400);
+  }
+  if (!nacl.sign.detached.verify(shuffleMessage(config.cluster, col.registry, expires),
+      Buffer.from(signature, "base64"), new PublicKey(admin).toBytes())) {
+    return c.json({ error: "invalid shuffle signature" }, 403);
+  }
+  const registry = registryOf(new PublicKey(col.core_collection));
+  if (registry.toBase58() !== col.registry) return c.json({ error: "registry mismatch" }, 409);
+  const chain = await fetchRegistry(registry, "finalized");
+  if (chain.admin !== admin) return c.json({ error: "registry admin signature required" }, 403);
+  if (nowSec() >= expires) return c.json({ error: "shuffle signature expired" }, 400);
+  if (chain.maxSupply !== col.max_supply || chain.shuffleCommit !== col.shuffle_commit ||
+      !/^[0-9a-f]{64}$/.test(col.shuffle_seed) ||
+      createHash("sha256").update(Buffer.from(col.shuffle_seed, "hex")).digest("hex") !== chain.shuffleCommit) {
+    return c.json({ error: "collection does not match the committed shuffle" }, 409);
+  }
+  db.transaction(() => {
+    const result = db.run("UPDATE collection SET sequential = 0, cursor = 0 WHERE slug = ? AND sequential = 1", [col.slug]);
+    if (result.changes) db.run("DELETE FROM returned WHERE slug = ?", [col.slug]);
+  }).immediate();
+  return c.json({ registry: col.registry, sequential: false });
 });
 
 app.post("/c/:slug/reserve", async (c) => {

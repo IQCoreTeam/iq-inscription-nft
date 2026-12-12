@@ -141,6 +141,7 @@ export type OnChainRegistry = {
   registrar: string;
   admin: string;
   currency: string; // "SOL" or the mint base58
+  shuffleCommit: string;
   bitmap: Uint8Array; // one bit per index, index i at bit i-1
 };
 
@@ -149,11 +150,15 @@ export type OnChainRegistry = {
 // the same offsets in both layouts, and the currency field (if present) is
 // detected by the account size. So the backend reads old and new registries
 // alike, which is what lets it deploy before the program upgrade + migration.
+const registryDiscriminator = Buffer.from(idl.accounts.find((a: { name: string }) => a.name === "Registry").discriminator);
 const FROZEN_END = 291; // 8 disc + fixed fields + 1 frozen byte
-export async function fetchRegistry(registry: PublicKey): Promise<OnChainRegistry> {
-  const info = await connection.getAccountInfo(registry, "confirmed");
+export async function fetchRegistry(registry: PublicKey, commitment: "confirmed" | "finalized" = "confirmed"): Promise<OnChainRegistry> {
+  const info = await connection.getAccountInfo(registry, commitment);
   if (!info) throw new Error(`registry ${registry.toBase58()} not found on chain`);
   const d = info.data;
+  if (!info.owner.equals(config.programId) || !d.subarray(0, 8).equals(registryDiscriminator)) {
+    throw new Error("Invalid registry account");
+  }
   const pk = (o: number) => new PublicKey(d.subarray(o, o + 32)).toBase58();
   const maxSupply = d.readUInt32LE(138);
   const oldTotal = FROZEN_END + 4 + Math.ceil(maxSupply / 8);
@@ -174,6 +179,7 @@ export async function fetchRegistry(registry: PublicKey): Promise<OnChainRegistr
     registrar: pk(42),
     admin: pk(74),
     currency: currency === SOL_SENTINEL ? "SOL" : currency,
+    shuffleCommit: d.subarray(258, 290).toString("hex"),
     bitmap: Uint8Array.from(d.subarray(vecOff + 4, vecOff + 4 + vecLen)),
   };
 }
