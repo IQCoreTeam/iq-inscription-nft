@@ -650,12 +650,25 @@ export function startJobs() {
   setInterval(currencies, 3600_000);
 }
 
+// Mint verification walks chunk transactions before writing a response. Keep
+// ordinary endpoints on the short timeout; only co-sign requests get more time.
+export const httpServerOptions = {
+  idleTimeout: 10,
+  fetch(req: Request, server: { timeout(req: Request, seconds: number): void }) {
+    const pathname = new URL(req.url).pathname;
+    if (req.method === "POST" && (/^\/c\/[^/]+\/mint$/.test(pathname) || pathname === "/single/mint")) {
+      server.timeout(req, config.mintHttpIdleSeconds);
+    }
+    return app.fetch(req);
+  },
+};
+
 if (import.meta.main) {
   lastReconcile = await reconcile().catch((e) => {
     console.error("[boot reconcile]", e);
     return null;
   });
   startJobs();
-  Bun.serve({ port: config.port, fetch: app.fetch });
+  Bun.serve({ ...httpServerOptions, port: config.port });
   console.log(`iq-inscription-nft backend on :${config.port} (${config.cluster}, program ${config.programId.toBase58()})`);
 }
