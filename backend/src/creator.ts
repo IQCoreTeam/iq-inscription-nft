@@ -18,7 +18,7 @@ import * as anchor from "@coral-xyz/anchor";
 import BN from "bn.js";
 import { config } from "./config.ts";
 import { db, nowSec } from "./db.ts";
-import { program, registryOf, collectionAuthOf, PLATFORM_TREASURY } from "./program.ts";
+import { program, registryOf, collectionAuthOf, buildInitPhasesIx, depositFor, PLATFORM_TREASURY } from "./program.ts";
 import { uploadToArweave, uploadWallet } from "./arweave.ts";
 import { assetUri } from "./metadata.ts";
 import { isSol } from "./currencies.ts";
@@ -46,7 +46,6 @@ export type DeploySpec = {
   symbol: string;
   description: string;
   price: number;
-  deposit: number;
   royaltyBps: number;
   sequential: boolean;
   // The mint the price is paid in: "SOL" (native) or an SPL/Token-2022 mint
@@ -205,7 +204,6 @@ export async function buildDeploy(args: {
       config.registrar.publicKey,
       args.creatorPubkey,
       new BN(args.spec.price),
-      new BN(args.spec.deposit),
       args.creatorPubkey,
       isSol(args.spec.currency) ? PublicKey.default : new PublicKey(args.spec.currency),
     )
@@ -219,6 +217,9 @@ export async function buildDeploy(args: {
     .instruction();
 
   const tx = new Transaction().add(...createIxs, initIx);
+  // Every item collection mints through a phase; the first one is the open
+  // public mint at the registry price. Single registries have no phases.
+  if (args.itemCount > 0) tx.add(await buildInitPhasesIx(registry, args.payerPubkey));
   // Deploy fee, atomic with the deploy (no extra signature): the storage the
   // creator used goes back to the upload wallet, the rest to the platform treasury.
   const charge = deployCharge(args.itemCount, args.uploadLamports);
@@ -249,7 +250,7 @@ export function recordCollection(args: {
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?20, ?19)`,
     ).run(
       spec.slug, args.collectionPubkey.toBase58(), args.registry.toBase58(), spec.name, spec.symbol, spec.description,
-      args.creatorPubkey.toBase58(), staged.itemCount, spec.price, spec.deposit, spec.sequential ? 1 : 0,
+      args.creatorPubkey.toBase58(), staged.itemCount, spec.price, depositFor(spec.price, spec.currency), spec.sequential ? 1 : 0,
       staged.seed.toString("hex"), staged.shuffleCommit, args.manifestSig, staged.manifestHash, args.metaSig,
       args.logoSig ?? null, args.bannerSig ?? null, nowSec(), isSol(spec.currency) ? null : spec.currency,
     );

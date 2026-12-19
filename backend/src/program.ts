@@ -27,6 +27,9 @@ export function registryOf(collection: PublicKey): PublicKey {
 export function collectionAuthOf(registry: PublicKey): PublicKey {
   return PublicKey.findProgramAddressSync([enc.encode("collection-auth"), registry.toBuffer()], config.programId)[0];
 }
+export function phasesOf(registry: PublicKey): PublicKey {
+  return PublicKey.findProgramAddressSync([enc.encode("phases"), registry.toBuffer()], config.programId)[0];
+}
 export function inscriptionPda(sig: Uint8Array): PublicKey {
   return PublicKey.findProgramAddressSync(
     [enc.encode("inscription"), Buffer.from(sig.slice(0, 32)), Buffer.from(sig.slice(32))],
@@ -60,7 +63,16 @@ function splAccounts(currencyMint: string | null | undefined, treasury: PublicKe
   };
 }
 
+// The program's deposit rule (DEPOSIT_CAP_LAMPORTS in lib.rs): the part of a SOL
+// price paid to the creator at reservation. The program subtracts the same
+// amount at mint, so the two constants must stay equal.
+const DEPOSIT_CAP_LAMPORTS = 14_000_000;
+export const depositFor = (price: number, currencyMint: string | null | undefined): number =>
+  isSol(currencyMint) ? Math.min(price, DEPOSIT_CAP_LAMPORTS) : 0;
+
 export function buildRegisterItemIx(t: Target, a: {
+  phaseId: number;
+  price: number; // the price reserved at; the program refuses a different one
   index: number;
   contentHash: Uint8Array; // 32
   inscriptionSig: Uint8Array; // 64
@@ -73,12 +85,14 @@ export function buildRegisterItemIx(t: Target, a: {
 }): Promise<TransactionInstruction> {
   const registry = registryOf(t.collection);
   return program.methods
-    .registerItem(a.index, Array.from(a.contentHash), Array.from(a.inscriptionSig), Array.from(a.metaSig), a.name, a.uri)
+    .registerItem(a.phaseId, new anchor.BN(a.price), a.index, Array.from(a.contentHash), Array.from(a.inscriptionSig), Array.from(a.metaSig), a.name, a.uri)
     .accountsStrict({
       minter: a.minter,
       owner: a.owner,
       registrar: config.registrar.publicKey,
       registry,
+      phases: phasesOf(registry),
+      pass: null,
       inscriptionRecord: inscriptionPda(a.inscriptionSig),
       collection: t.collection,
       collectionAuth: collectionAuthOf(registry),
@@ -89,6 +103,13 @@ export function buildRegisterItemIx(t: Target, a: {
       systemProgram: SystemProgram.programId,
       ...splAccounts(t.currencyMint, t.treasury, a.minter),
     })
+    .instruction();
+}
+
+export function buildInitPhasesIx(registry: PublicKey, payer: PublicKey): Promise<TransactionInstruction> {
+  return program.methods
+    .initPhases()
+    .accountsStrict({ payer, registry, phases: phasesOf(registry), systemProgram: SystemProgram.programId })
     .instruction();
 }
 
@@ -176,6 +197,31 @@ export async function fetchRegistry(registry: PublicKey): Promise<OnChainRegistr
     currency: currency === SOL_SENTINEL ? "SOL" : currency,
     bitmap: Uint8Array.from(d.subarray(vecOff + 4, vecOff + 4 + vecLen)),
   };
+}
+
+export type OnChainPhase = {
+  id: number;
+  minted: number;
+  price: number;
+  startAt: number;
+  endAt: number; // 0 = no end
+  maxMints: number; // 0 = no cap
+  perWallet: number; // 0 = unlimited
+  gate: "open" | "merkle" | "token" | "nft";
+};
+
+export async function fetchPhases(registry: PublicKey): Promise<OnChainPhase[]> {
+  const acc: any = await (program.account as any).phases.fetch(phasesOf(registry), "confirmed");
+  return acc.phases.map((p: any) => ({
+    id: p.id,
+    minted: p.minted,
+    price: p.config.price.toNumber(),
+    startAt: p.config.startAt.toNumber(),
+    endAt: p.config.endAt.toNumber(),
+    maxMints: p.config.maxMints,
+    perWallet: p.config.perWallet,
+    gate: Object.keys(p.config.gate)[0],
+  }));
 }
 
 export const isMinted = (bitmap: Uint8Array, index: number): boolean =>

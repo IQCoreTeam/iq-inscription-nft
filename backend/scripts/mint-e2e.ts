@@ -19,12 +19,14 @@ import { writer } from "@iqlabs-official/solana-sdk";
 import * as anchor from "@coral-xyz/anchor";
 import { config } from "../src/config.ts";
 import { dbRootSeed, feedSeed, userInventoryPda } from "../src/feed.ts";
-import { getCollection } from "../src/collections.ts";
+import { getCollection, syncMintPhase } from "../src/collections.ts";
 
 const { values: a } = parseArgs({ options: { slug: { type: "string" }, funder: { type: "string" } } });
 if (!a.slug || !a.funder) throw new Error("--slug and --funder required");
 const col = getCollection(a.slug)!;
 assert.ok(col, `collection ${a.slug} not in the backend DB`);
+// The server does this at boot (reconcile): the price and deposit come from the chain's phase.
+assert.ok(await syncMintPhase(col), "the collection has no open mint phase");
 
 const connection = new Connection(config.rpcUrls[0], "confirmed");
 const funder = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(a.funder.replace(/^~/, process.env.HOME!), "utf8"))));

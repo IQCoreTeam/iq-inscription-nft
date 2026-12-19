@@ -12,7 +12,8 @@ const config = {
   tensorBase: "https://tensor.invalid",
 };
 mock.module("../backend/src/config", () => ({ config }));
-mock.module("../backend/src/program.ts", () => ({ PLATFORM_TREASURY: "fixture-treasury" }));
+// collections.ts imports these names; the tensor sync calls none of them.
+mock.module("../backend/src/program.ts", () => ({ PLATFORM_TREASURY: "fixture-treasury", depositFor: () => 0, fetchPhases: async () => [] }));
 const { db } = await import("../backend/src/db");
 const { syncAll, recentSales, activeListings, recentListings } = await import("../backend/src/tensor");
 

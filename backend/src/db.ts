@@ -27,8 +27,8 @@ CREATE TABLE IF NOT EXISTS collection (
   creator          TEXT NOT NULL,   -- creator wallet = registry admin
   treasury         TEXT NOT NULL,
   max_supply       INTEGER NOT NULL, -- 0 = single-NFT registry (no items)
-  price_lamports   INTEGER NOT NULL,
-  deposit_lamports INTEGER NOT NULL,
+  price_lamports   INTEGER NOT NULL, -- mirror of the open phase's price (collections.ts syncMintPhase)
+  deposit_lamports INTEGER NOT NULL, -- the deposit rule applied to that price
   sequential       INTEGER NOT NULL DEFAULT 0, -- 1 = indices in order, 0 = shuffled
   shuffle_seed     TEXT NOT NULL,   -- 64 hex, SECRET until sellout
   shuffle_commit   TEXT NOT NULL,   -- sha256(seed) hex, committed on chain
@@ -144,6 +144,12 @@ for (const col of ["logo_sig TEXT", "banner_sig TEXT", "last_mint_at INTEGER NOT
   try { db.exec(`ALTER TABLE collection ADD COLUMN ${col}`); } catch (e) { /* column already exists */ }
 }
 
+// The phase a reservation mints in and the price it was quoted, so the co-signed
+// mint names both and the program can refuse a price changed in between.
+for (const col of ["phase_id INTEGER NOT NULL DEFAULT 0", "price_lamports INTEGER NOT NULL DEFAULT 0"]) {
+  try { db.exec(`ALTER TABLE reservation ADD COLUMN ${col}`); } catch (e) { /* column already exists */ }
+}
+
 export type CollectionRow = {
   slug: string;
   core_collection: string;
@@ -200,6 +206,8 @@ export type ReservationRow = {
   asset: string | null;
   created_at: number;
   expires_at: number;
+  phase_id: number;
+  price_lamports: number;
 };
 
 export const nowSec = () => Math.floor(Date.now() / 1000);

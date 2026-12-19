@@ -28,6 +28,8 @@ export async function coSignRegisterItem(c: CollectionRow, item: ItemRow, r: Res
   const ix = await buildRegisterItemIx(
     { collection: new PublicKey(c.core_collection), treasury: new PublicKey(c.treasury), currencyMint: c.currency_mint },
     {
+      phaseId: r.phase_id,
+      price: r.price_lamports,
       index: item.item_index,
       contentHash: Buffer.from(item.image_sha256, "hex"),
       inscriptionSig: sigBytes(inscriptionSig),

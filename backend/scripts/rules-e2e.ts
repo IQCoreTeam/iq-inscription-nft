@@ -67,7 +67,7 @@ async function main() {
     sendAndConfirmTransaction(connection, new Transaction().add(SystemProgram.transfer({ fromPubkey: from.publicKey, toPubkey: to, lamports })), [from], { commitment: "confirmed" });
 
   // Deploy the collection through the real CLI (one tx for collection + registry).
-  const cli = Bun.spawnSync(["bun", "backend/scripts/deploy-collection.ts", "--dir", dir, "--slug", slug, "--name", "Rules", "--symbol", "RULE", "--price", "3000000", "--deposit", "1000000", "--sequential", "--creator", a.funder!, "--skip-feed"], { env: process.env, stdout: "pipe", stderr: "pipe" });
+  const cli = Bun.spawnSync(["bun", "backend/scripts/deploy-collection.ts", "--dir", dir, "--slug", slug, "--name", "Rules", "--symbol", "RULE", "--price", "3000000", "--sequential", "--creator", a.funder!, "--skip-feed"], { env: process.env, stdout: "pipe", stderr: "pipe" });
   const cliOut = cli.stdout.toString() + cli.stderr.toString();
   assert.equal(cli.exitCode, 0, cliOut);
   console.log(cliOut.split("\n").filter((l) => l.includes("one tx") || l.includes("deployed")).join("\n"));

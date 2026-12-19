@@ -18,7 +18,7 @@ const { recordCollection } = await import("./creator.ts");
 const { heldBy, mintedIndices } = await import("./collections.ts");
 const { getReservation, markLanded } = await import("./reservations.ts");
 
-const spec = { slug: "landed", name: "Landed", symbol: "LND", description: "", price: 0, deposit: 0, royaltyBps: 0, sequential: true };
+const spec = { slug: "landed", name: "Landed", symbol: "LND", description: "", price: 0, royaltyBps: 0, sequential: true };
 const items = [1, 2, 3].map((index) => ({ index, name: `Item ${index}`, bytes: Buffer.alloc(0), mime: "image/png", template: {} }));
 recordCollection({
   spec, items, collectionPubkey: Keypair.generate().publicKey, registry: Keypair.generate().publicKey,

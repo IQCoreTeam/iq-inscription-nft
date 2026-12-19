@@ -36,6 +36,12 @@ mock.module("../backend/src/program.ts", () => ({
     await gate;
     return { bitmap: mintedBitmap };
   },
+  // One open phase at whatever price the test stored for the collection.
+  fetchPhases: async (registry: { toBase58(): string }) => [{
+    id: 0, minted: 0, startAt: 0, endAt: 0, maxMints: 0, perWallet: 0, gate: "open",
+    price: (db.query("SELECT price_lamports AS p FROM collection WHERE registry = ?").get(registry.toBase58()) as any).p,
+  }],
+  depositFor: (price: number) => Math.min(price, 14_000_000),
   isMinted: (bitmap: Uint8Array, index: number) =>
     ((bitmap[(index - 1) >> 3] ?? 0) & (1 << ((index - 1) & 7))) !== 0,
 }));

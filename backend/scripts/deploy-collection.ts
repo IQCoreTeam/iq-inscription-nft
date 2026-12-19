@@ -6,7 +6,7 @@
 //
 //   bun --env-file backend/.env.devnet run backend/scripts/deploy-collection.ts \
 //     --dir backend/test-assets --slug test-monks --name "Test Monks" --symbol TMONK \
-//     --price 10000000 --deposit 2000000 --creator ~/Desktop/deploy/deploy.json
+//     --price 10000000 --creator ~/Desktop/deploy/deploy.json
 //
 //   --single --slug iq6900-inscriptions --name "IQ6900 Inscriptions" --symbol IQNFT
 //     creates a max_supply 0 registry for single NFTs (no folder).
@@ -29,7 +29,6 @@ const { values: a } = parseArgs({
     symbol: { type: "string" },
     description: { type: "string", default: "" },
     price: { type: "string", default: "0" },
-    deposit: { type: "string", default: "0" },
     "royalty-bps": { type: "string", default: "500" },
     sequential: { type: "boolean", default: false },
     single: { type: "boolean", default: false },
@@ -46,8 +45,6 @@ const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg"
 const creator = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(a.creator!.replace(/^~/, process.env.HOME!), "utf8"))));
 const connection = new Connection(config.rpcUrls[0], "confirmed");
 const price = Number(a.price);
-const deposit = Number(a.deposit);
-if (deposit > price) throw new Error("deposit cannot exceed price");
 
 // 1. Items: read the folder, pair image i with template i.
 function readItems(dir: string): StageItem[] {
@@ -73,8 +70,8 @@ function readItems(dir: string): StageItem[] {
 
 async function main() {
   const items: StageItem[] = a.single ? [] : readItems(a.dir!);
-  const spec: DeploySpec = { slug: a.slug!, name: a.name!, symbol: a.symbol!, description: a.description!, price, deposit, royaltyBps: Number(a["royalty-bps"]), sequential: !!a.sequential };
-  console.log(`${spec.slug}: ${items.length} items, price ${price}, deposit ${deposit}, creator ${creator.publicKey.toBase58()}`);
+  const spec: DeploySpec = { slug: a.slug!, name: a.name!, symbol: a.symbol!, description: a.description!, price, royaltyBps: Number(a["royalty-bps"]), sequential: !!a.sequential, currency: "SOL" };
+  console.log(`${spec.slug}: ${items.length} items, price ${price}, creator ${creator.publicKey.toBase58()}`);
 
   // Images to Arweave + the manifest/collection.json bytes (shuffle seed stays server-side).
   const staged = await stageCollection(spec, items);

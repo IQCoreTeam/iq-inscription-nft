@@ -5,7 +5,8 @@ import { config } from "./config.ts";
 import { db, nowSec, type CollectionRow, type ItemRow } from "./db.ts";
 import { derivePermutation } from "./shuffle.ts";
 import { currencyInfo } from "./currencies.ts";
-import { PLATFORM_TREASURY, type OnChainSlot } from "./program.ts";
+import { PublicKey } from "@solana/web3.js";
+import { PLATFORM_TREASURY, depositFor, fetchPhases, type OnChainPhase, type OnChainSlot } from "./program.ts";
 
 const bySlug = db.query<CollectionRow, [string]>("SELECT * FROM collection WHERE slug = ?");
 // Bump order (pump.fun style) by latest activity: a mint or a launch, whichever
@@ -71,6 +72,26 @@ export function heldBy(wallet: string) {
 
 export function ownersOf(slug: string): number {
   return ownersStmt.get(slug)?.n ?? 0;
+}
+
+// The phase a plain reservation mints in: live, open to everyone, supply left.
+// Gated and per-wallet phases need a pass and are not served here yet. The price
+// and its deposit are mirrored into the collection row (and `c`), which is what
+// the public view and the deposit check read.
+const setPrice = db.query("UPDATE collection SET price_lamports = ?2, deposit_lamports = ?3 WHERE slug = ?1");
+export async function syncMintPhase(c: CollectionRow): Promise<OnChainPhase | null> {
+  const now = nowSec();
+  const phase = (await fetchPhases(new PublicKey(c.registry))).find(
+    (p) => p.gate === "open" && p.perWallet === 0 && now >= p.startAt && (p.endAt === 0 || now <= p.endAt) && (p.maxMints === 0 || p.minted < p.maxMints)
+  );
+  if (!phase) return null;
+  const deposit = depositFor(phase.price, c.currency_mint);
+  if (c.price_lamports !== phase.price || c.deposit_lamports !== deposit) {
+    setPrice.run(c.slug, phase.price, deposit);
+    c.price_lamports = phase.price;
+    c.deposit_lamports = deposit;
+  }
+  return phase;
 }
 
 const permutations = new Map<string, number[]>();

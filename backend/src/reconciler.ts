@@ -6,7 +6,7 @@
 
 import { PublicKey } from "@solana/web3.js";
 import { db } from "./db.ts";
-import { listCollections, upsertSlot } from "./collections.ts";
+import { listCollections, syncMintPhase, upsertSlot } from "./collections.ts";
 import { fetchCollectionAssets, fetchRegistry, mintedIndicesOf } from "./program.ts";
 import { markConfirmed } from "./reservations.ts";
 
@@ -22,6 +22,9 @@ export async function reconcile(): Promise<ReconcileReport> {
   for (const c of listCollections()) {
     if (c.max_supply === 0) continue; // single-NFT registries have no numbers
     report.collections++;
+    // Keep the mirrored price current for the public view. Its own failure must
+    // not stop the mint mirror below.
+    await syncMintPhase(c).catch((e) => console.error(`[reconciler] ${c.slug}: phases unreadable: ${e.message}`));
     const reg = await fetchRegistry(new PublicKey(c.registry));
     const sold = mintedIndicesOf(reg.bitmap, reg.maxSupply);
     for (const index of sold) {

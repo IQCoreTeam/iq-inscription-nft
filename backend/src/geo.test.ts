@@ -23,7 +23,7 @@ const assets: Record<string, string> = {};
 for (const [slug, currency] of [["geo-sol", "SOL"], ["geo-stock", NVDA]]) {
   const items = [{ index: 1, name: `${slug} 1`, bytes: Buffer.alloc(0), mime: "image/png", template: {} }];
   recordCollection({
-    spec: { slug, name: slug, symbol: "GEO", description: "", price: 1000, deposit: 0, royaltyBps: 0, sequential: true, currency },
+    spec: { slug, name: slug, symbol: "GEO", description: "", price: 1000, royaltyBps: 0, sequential: true, currency },
     items, collectionPubkey: Keypair.generate().publicKey, registry: Keypair.generate().publicKey,
     creatorPubkey: Keypair.generate().publicKey, manifestSig: "manifest", metaSig: "metadata",
     staged: { seed: Buffer.alloc(32), shuffleCommit: "commit", manifestHash: "hash", manifestJson: "", collectionJson: "", itemCount: 1,

@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { db, nowSec, type CollectionRow } from "./db.ts";
 import { config } from "./config.ts";
-import { getItem, permutationOf } from "./collections.ts";
+import { getItem, permutationOf, syncMintPhase } from "./collections.ts";
 import { withConnection } from "./rpcpool.ts";
 import { fetchRegistry, isMinted } from "./program.ts";
 
@@ -40,8 +40,8 @@ const deleteReturned = db.query("DELETE FROM returned WHERE slug = ? AND item_in
 const getCursor = db.query<{ cursor: number }, [string]>("SELECT cursor FROM collection WHERE slug = ?");
 const setCursor = db.query("UPDATE collection SET cursor = ?2 WHERE slug = ?1");
 const insertReservation = db.query(
-  `INSERT INTO reservation (id, slug, item_index, wallet, burner, deposit_sig, state, created_at, expires_at)
-   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`
+  `INSERT INTO reservation (id, slug, item_index, wallet, burner, deposit_sig, state, created_at, expires_at, phase_id, price_lamports)
+   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
 );
 
 export type Reservation = {
@@ -100,6 +100,10 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
   new PublicKey(wallet);
   new PublicKey(burner);
   checkEligibility(c, wallet);
+  // The chain's phase decides the price; this also refreshes c.price_lamports
+  // and c.deposit_lamports, which the deposit check below reads.
+  const phase = await syncMintPhase(c);
+  if (!phase) throw new ReserveError(403, "no open mint phase right now");
   await checkDeposit(c, burner, depositSig);
 
   const permutation = permutationOf(c);
@@ -137,7 +141,7 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
       // A recovered mint predates this request. Only the usable item consumes its deposit.
       insertReservation.run(id, c.slug, index, wallet, burner,
         c.deposit_lamports && !minted ? depositSig : null,
-        minted ? "confirmed" : "reserved", now, expiresAt);
+        minted ? "confirmed" : "reserved", now, expiresAt, phase.id, phase.price);
       db.run("COMMIT");
     } catch (e) {
       db.run("ROLLBACK");
