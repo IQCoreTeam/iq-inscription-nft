@@ -8,6 +8,269 @@
   },
   "instructions": [
     {
+      "name": "add_phase",
+      "discriminator": [
+        245,
+        220,
+        147,
+        40,
+        30,
+        207,
+        36,
+        127
+      ],
+      "accounts": [
+        {
+          "name": "admin",
+          "signer": true,
+          "relations": [
+            "registry"
+          ]
+        },
+        {
+          "name": "registry",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  103,
+                  105,
+                  115,
+                  116,
+                  114,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry.collection",
+                "account": "Registry"
+              }
+            ]
+          }
+        },
+        {
+          "name": "phases",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  104,
+                  97,
+                  115,
+                  101,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "config",
+          "type": {
+            "defined": {
+              "name": "PhaseConfig"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "claim_pass",
+      "discriminator": [
+        142,
+        248,
+        188,
+        66,
+        234,
+        101,
+        198,
+        211
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "wallet",
+          "docs": [
+            "signature needed: a pass only lets this wallet be minted to."
+          ]
+        },
+        {
+          "name": "registry",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  103,
+                  105,
+                  115,
+                  116,
+                  114,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry.collection",
+                "account": "Registry"
+              }
+            ]
+          }
+        },
+        {
+          "name": "phases",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  104,
+                  97,
+                  115,
+                  101,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry"
+              }
+            ]
+          }
+        },
+        {
+          "name": "pass",
+          "writable": true
+        },
+        {
+          "name": "gate_nft",
+          "docs": [
+            "NFT whose token account is gate_token. Owner and contents are checked in",
+            "the handler."
+          ],
+          "optional": true
+        },
+        {
+          "name": "gate_token",
+          "optional": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "phase_id",
+          "type": "u8"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "vec": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "init_phases",
+      "discriminator": [
+        69,
+        189,
+        84,
+        45,
+        21,
+        236,
+        152,
+        170
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "registry",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  103,
+                  105,
+                  115,
+                  116,
+                  114,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry.collection",
+                "account": "Registry"
+              }
+            ]
+          }
+        },
+        {
+          "name": "phases",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  104,
+                  97,
+                  115,
+                  101,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "initialize_registry",
       "discriminator": [
         189,
@@ -134,10 +397,6 @@
           "type": "u64"
         },
         {
-          "name": "deposit_lamports",
-          "type": "u64"
-        },
-        {
           "name": "treasury",
           "type": "pubkey"
         },
@@ -231,6 +490,34 @@
           }
         },
         {
+          "name": "phases",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  104,
+                  97,
+                  115,
+                  101,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry"
+              }
+            ]
+          }
+        },
+        {
+          "name": "pass",
+          "writable": true,
+          "optional": true
+        },
+        {
           "name": "inscription_record",
           "writable": true
         },
@@ -316,6 +603,14 @@
         }
       ],
       "args": [
+        {
+          "name": "phase_id",
+          "type": "u8"
+        },
+        {
+          "name": "expected_price",
+          "type": "u64"
+        },
         {
           "name": "index",
           "type": "u32"
@@ -523,6 +818,82 @@
       ]
     },
     {
+      "name": "remove_phase",
+      "discriminator": [
+        211,
+        106,
+        190,
+        88,
+        39,
+        194,
+        49,
+        153
+      ],
+      "accounts": [
+        {
+          "name": "admin",
+          "signer": true,
+          "relations": [
+            "registry"
+          ]
+        },
+        {
+          "name": "registry",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  103,
+                  105,
+                  115,
+                  116,
+                  114,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry.collection",
+                "account": "Registry"
+              }
+            ]
+          }
+        },
+        {
+          "name": "phases",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  104,
+                  97,
+                  115,
+                  101,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "id",
+          "type": "u8"
+        }
+      ]
+    },
+    {
       "name": "rotate_registrar",
       "discriminator": [
         217,
@@ -631,68 +1002,6 @@
       ]
     },
     {
-      "name": "set_price",
-      "discriminator": [
-        16,
-        19,
-        182,
-        8,
-        149,
-        83,
-        72,
-        181
-      ],
-      "accounts": [
-        {
-          "name": "admin",
-          "signer": true,
-          "relations": [
-            "registry"
-          ]
-        },
-        {
-          "name": "registry",
-          "writable": true,
-          "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  114,
-                  101,
-                  103,
-                  105,
-                  115,
-                  116,
-                  114,
-                  121
-                ]
-              },
-              {
-                "kind": "account",
-                "path": "registry.collection",
-                "account": "Registry"
-              }
-            ]
-          }
-        }
-      ],
-      "args": [
-        {
-          "name": "price_lamports",
-          "type": "u64"
-        },
-        {
-          "name": "deposit_lamports",
-          "type": "u64"
-        },
-        {
-          "name": "treasury",
-          "type": "pubkey"
-        }
-      ]
-    },
-    {
       "name": "set_royalties",
       "discriminator": [
         198,
@@ -796,6 +1105,60 @@
               }
             }
           }
+        }
+      ]
+    },
+    {
+      "name": "set_treasury",
+      "discriminator": [
+        57,
+        97,
+        196,
+        95,
+        195,
+        206,
+        106,
+        136
+      ],
+      "accounts": [
+        {
+          "name": "admin",
+          "signer": true,
+          "relations": [
+            "registry"
+          ]
+        },
+        {
+          "name": "registry",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  103,
+                  105,
+                  115,
+                  116,
+                  114,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry.collection",
+                "account": "Registry"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "treasury",
+          "type": "pubkey"
         }
       ]
     },
@@ -999,6 +1362,90 @@
           "type": "string"
         }
       ]
+    },
+    {
+      "name": "update_phase",
+      "discriminator": [
+        192,
+        90,
+        97,
+        235,
+        207,
+        129,
+        59,
+        5
+      ],
+      "accounts": [
+        {
+          "name": "admin",
+          "signer": true,
+          "relations": [
+            "registry"
+          ]
+        },
+        {
+          "name": "registry",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  103,
+                  105,
+                  115,
+                  116,
+                  114,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry.collection",
+                "account": "Registry"
+              }
+            ]
+          }
+        },
+        {
+          "name": "phases",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  104,
+                  97,
+                  115,
+                  101,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "registry"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "id",
+          "type": "u8"
+        },
+        {
+          "name": "config",
+          "type": {
+            "defined": {
+              "name": "PhaseConfig"
+            }
+          }
+        }
+      ]
     }
   ],
   "accounts": [
@@ -1013,6 +1460,32 @@
         170,
         23,
         220
+      ]
+    },
+    {
+      "name": "Pass",
+      "discriminator": [
+        40,
+        247,
+        140,
+        113,
+        56,
+        14,
+        57,
+        44
+      ]
+    },
+    {
+      "name": "Phases",
+      "discriminator": [
+        139,
+        16,
+        115,
+        244,
+        56,
+        255,
+        186,
+        171
       ]
     },
     {
@@ -1119,9 +1592,130 @@
       "code": 6017,
       "name": "AlreadyMigratedOrBad",
       "msg": "registry is already migrated or has an unexpected size"
+    },
+    {
+      "code": 6018,
+      "name": "UnknownPhase",
+      "msg": "no phase with this id"
+    },
+    {
+      "code": 6019,
+      "name": "PhaseNotActive",
+      "msg": "the phase has not started or has ended"
+    },
+    {
+      "code": 6020,
+      "name": "PhaseSoldOut",
+      "msg": "the phase has no mints left"
+    },
+    {
+      "code": 6021,
+      "name": "PriceChanged",
+      "msg": "the phase price is not the price that was reserved"
+    },
+    {
+      "code": 6022,
+      "name": "PassMissing",
+      "msg": "this phase needs the wallet's pass account"
+    },
+    {
+      "code": 6023,
+      "name": "WalletLimitReached",
+      "msg": "the wallet reached its limit for this phase"
+    },
+    {
+      "code": 6024,
+      "name": "TooManyPhases",
+      "msg": "a collection can hold at most 8 phases"
+    },
+    {
+      "code": 6025,
+      "name": "LastPhase",
+      "msg": "the last phase cannot be removed"
+    },
+    {
+      "code": 6026,
+      "name": "BadGate",
+      "msg": "a token gate needs a minimum amount above zero"
+    },
+    {
+      "code": 6027,
+      "name": "NotOnList",
+      "msg": "the wallet is not on this phase's list"
+    },
+    {
+      "code": 6028,
+      "name": "GateAccountsMissing",
+      "msg": "the accounts this gate needs were not passed"
+    },
+    {
+      "code": 6029,
+      "name": "GateNotMet",
+      "msg": "the wallet does not meet this phase's gate"
+    },
+    {
+      "code": 6030,
+      "name": "NoPhasesOnSingle",
+      "msg": "single registries have no phases"
     }
   ],
   "types": [
+    {
+      "name": "Gate",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Open"
+          },
+          {
+            "name": "Merkle",
+            "fields": [
+              {
+                "name": "root",
+                "type": {
+                  "array": [
+                    "u8",
+                    32
+                  ]
+                }
+              },
+              {
+                "name": "list_sig",
+                "type": {
+                  "array": [
+                    "u8",
+                    64
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "name": "Token",
+            "fields": [
+              {
+                "name": "mint",
+                "type": "pubkey"
+              },
+              {
+                "name": "min_amount",
+                "type": "u64"
+              }
+            ]
+          },
+          {
+            "name": "Nft",
+            "fields": [
+              {
+                "name": "collection",
+                "type": "pubkey"
+              }
+            ]
+          }
+        ]
+      }
+    },
     {
       "name": "InscriptionRecord",
       "type": {
@@ -1159,6 +1753,112 @@
                 "u8",
                 64
               ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Pass",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "mints",
+            "type": "u16"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Phase",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "id",
+            "type": "u8"
+          },
+          {
+            "name": "minted",
+            "type": "u32"
+          },
+          {
+            "name": "config",
+            "type": {
+              "defined": {
+                "name": "PhaseConfig"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "PhaseConfig",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "price",
+            "type": "u64"
+          },
+          {
+            "name": "start_at",
+            "type": "i64"
+          },
+          {
+            "name": "end_at",
+            "type": "i64"
+          },
+          {
+            "name": "max_mints",
+            "type": "u32"
+          },
+          {
+            "name": "per_wallet",
+            "type": "u16"
+          },
+          {
+            "name": "gate",
+            "type": {
+              "defined": {
+                "name": "Gate"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Phases",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "registry",
+            "type": "pubkey"
+          },
+          {
+            "name": "next_id",
+            "type": "u8"
+          },
+          {
+            "name": "phases",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "Phase"
+                }
+              }
             }
           }
         ]

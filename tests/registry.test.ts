@@ -28,12 +28,17 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
+import { createHash } from "node:crypto";
+import { createMint, getOrCreateAssociatedTokenAccount, mintTo } from "@solana/spl-token";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 // ---------- harness ----------
 
-const provider = anchor.AnchorProvider.env();
+// One commitment for blockhash, preflight and confirmation: with the default
+// "processed" preflight a just-confirmed account can be invisible to the next call.
+const env = anchor.AnchorProvider.env();
+const provider = new anchor.AnchorProvider(env.connection, env.wallet, { commitment: "confirmed", preflightCommitment: "confirmed" });
 anchor.setProvider(provider);
 const connection = provider.connection;
 const idl = JSON.parse(readFileSync(join(ROOT, "target/idl/iq_inscription_nft.json"), "utf8"));
@@ -66,7 +71,47 @@ const registryOf = (collection: PublicKey) =>
   PublicKey.findProgramAddressSync([Buffer.from("registry"), collection.toBuffer()], PROGRAM_ID)[0];
 const authOf = (registry: PublicKey) =>
   PublicKey.findProgramAddressSync([Buffer.from("collection-auth"), registry.toBuffer()], PROGRAM_ID)[0];
+const phasesOf = (registry: PublicKey) =>
+  PublicKey.findProgramAddressSync([Buffer.from("phases"), registry.toBuffer()], PROGRAM_ID)[0];
+const passOf = (registry: PublicKey, phaseId: number, wallet: PublicKey) =>
+  PublicKey.findProgramAddressSync([Buffer.from("pass"), registry.toBuffer(), Buffer.from([phaseId]), wallet.toBuffer()], PROGRAM_ID)[0];
 const registryPda = registryOf(collectionPk);
+const DEPOSIT_CAP = 14_000_000;
+// Fetch the blockhash, simulate and confirm at one commitment, or preflight can miss the blockhash.
+const CONF = { commitment: "confirmed", preflightCommitment: "confirmed" } as const;
+// No SPL currency in these tables: the five optional payment accounts are absent.
+const NO_CURRENCY = { currencyMint: null, minterToken: null, treasuryToken: null, platformToken: null, tokenProgram: null };
+const OPEN = { open: {} };
+const phaseCfg = (o: { price?: number; startAt?: number; endAt?: number; maxMints?: number; perWallet?: number; gate?: any }) => ({
+  price: new BN(o.price ?? 0),
+  startAt: new BN(o.startAt ?? 0),
+  endAt: new BN(o.endAt ?? 0),
+  maxMints: o.maxMints ?? 0,
+  perWallet: o.perWallet ?? 0,
+  gate: o.gate ?? OPEN,
+});
+const editAcc = (admin: PublicKey, registry = registryPda) => ({ admin, registry, phases: phasesOf(registry) });
+// The program's allow-list tree: leaf = sha256(0, wallet), node = sha256(1, min, max).
+const sha = (...parts: Buffer[]) => createHash("sha256").update(Buffer.concat(parts)).digest();
+function merkle(wallets: PublicKey[]) {
+  let level = wallets.map((w) => sha(Buffer.from([0]), w.toBuffer()));
+  const levels = [level];
+  while (level.length > 1) {
+    const next: Buffer[] = [];
+    for (let i = 0; i < level.length; i += 2) {
+      const [a, b] = [level[i], level[i + 1] ?? level[i]].sort(Buffer.compare);
+      next.push(sha(Buffer.from([1]), a, b));
+    }
+    levels.push((level = next));
+  }
+  const proof = (i: number) =>
+    levels.slice(0, -1).map((l) => {
+      const sib = l[i ^ 1] ?? l[i];
+      i >>= 1;
+      return Array.from(sib);
+    });
+  return { root: Array.from(level[0]), proof };
+}
 const collectionAuthPda = authOf(registryPda);
 // The registry's minted bitmap: index i lives at bit i-1.
 const bitSet = (bitmap: number[], index: number) => (bitmap[Math.floor((index - 1) / 8)] >> ((index - 1) % 8)) & 1;
@@ -121,18 +166,23 @@ type ItemOpts = {
   contentHash?: number[];
   inscriptionSig?: number[];
   metaSig?: number[];
+  phaseId?: number;
+  expectedPrice?: number;
+  pass?: PublicKey | null;
 };
 
 function registerItemIx(o: ItemOpts): Promise<TransactionInstruction> {
   const registry = o.registry ?? registryPda;
   const sig = o.inscriptionSig ?? sigOf(o.index);
   return program.methods
-    .registerItem(o.index, o.contentHash ?? hashOf(o.index), sig, o.metaSig ?? sigOf(1000 + o.index), o.name ?? `Item #${o.index}`, o.uri ?? URI)
+    .registerItem(o.phaseId ?? 0, new BN(o.expectedPrice ?? 0), o.index, o.contentHash ?? hashOf(o.index), sig, o.metaSig ?? sigOf(1000 + o.index), o.name ?? `Item #${o.index}`, o.uri ?? URI)
     .accountsStrict({
       minter: o.minter ?? minterKp.publicKey,
       owner: o.owner ?? ownerKp.publicKey,
       registrar: o.registrar ?? registrarKp.publicKey,
       registry,
+      phases: phasesOf(registry),
+      pass: o.pass ?? null,
       inscriptionRecord: inscriptionPda(sig),
       collection: o.collection ?? collectionPk,
       collectionAuth: authOf(registry),
@@ -140,10 +190,33 @@ function registerItemIx(o: ItemOpts): Promise<TransactionInstruction> {
       platformTreasury: o.platformTreasury ?? PLATFORM_TREASURY,
       asset: o.asset,
       mplCoreProgram: MPL_CORE,
+      ...NO_CURRENCY,
       systemProgram: SystemProgram.programId,
     })
     .instruction();
 }
+
+const claimPass = (phaseId: number, wallet: PublicKey, proof: number[][] = [], gate: { nft?: PublicKey; token?: PublicKey } = {}, registry = registryPda) =>
+  program.methods
+    .claimPass(phaseId, proof)
+    .accountsStrict({
+      payer: minterKp.publicKey,
+      wallet,
+      registry,
+      phases: phasesOf(registry),
+      pass: passOf(registry, phaseId, wallet),
+      gateNft: gate.nft ?? null,
+      gateToken: gate.token ?? null,
+      systemProgram: SystemProgram.programId,
+    })
+    .signers([minterKp])
+    .rpc(CONF);
+
+const initPhases = (registry: PublicKey) =>
+  program.methods
+    .initPhases()
+    .accountsStrict({ payer: adminKp.publicKey, registry, phases: phasesOf(registry), systemProgram: SystemProgram.programId })
+    .rpc(CONF);
 
 // Build, sign and send the way production will: the burner is the fee payer, the
 // registrar co-signs, the asset is an ephemeral keypair. Plain legacy tx.
@@ -188,7 +261,6 @@ function initIx(o: {
   collection: PublicKey;
   maxSupply: number;
   price?: number;
-  deposit?: number;
   admin?: PublicKey;
   registrar?: PublicKey;
 }) {
@@ -202,8 +274,8 @@ function initIx(o: {
       o.registrar ?? registrarKp.publicKey,
       o.admin ?? adminKp.publicKey,
       new BN(o.price ?? 0),
-      new BN(o.deposit ?? 0),
-      treasuryPk
+      treasuryPk,
+      PublicKey.default
     )
     .accountsStrict({
       payer: adminKp.publicKey,
@@ -278,9 +350,19 @@ async function main() {
     assert.deepEqual(Array.from(reg.manifestSig), sigOf(99));
   });
 
-  await test("initialize_registry rejects deposit over price", async () => {
-    const pk = await newCollection("Bad deposit", false);
-    await expectFail(initIx({ collection: pk, maxSupply: 5, price: 10, deposit: 11 }).rpc(), "DepositOverPrice", "deposit > price");
+  await test("init_phases: anyone creates the one open phase at the registry price, once", async () => {
+    await expectFail(sendItem({ index: 1, asset: PublicKey.default }, Keypair.generate()), "AccountNotInitialized", "mint before phases exist");
+    await program.methods
+      .initPhases()
+      .accountsStrict({ payer: attackerKp.publicKey, registry: registryPda, phases: phasesOf(registryPda), systemProgram: SystemProgram.programId })
+      .signers([attackerKp])
+      .rpc(CONF);
+    const ph: any = await (program.account as any).phases.fetch(phasesOf(registryPda));
+    assert.equal(ph.phases.length, 1);
+    assert.equal(ph.phases[0].id, 0);
+    assert.equal(ph.phases[0].config.price.toNumber(), 0);
+    assert.ok(ph.phases[0].config.gate.open, "default phase is open");
+    await expectFail(initPhases(registryPda), "already in use", "init_phases twice");
   });
 
   await test("initialize_registry rejects a collection not under the program PDA", async () => {
@@ -358,9 +440,9 @@ async function main() {
   await test("duplicate index inside one transaction fails and rolls back", async () => {
     const a = Keypair.generate();
     const b = Keypair.generate();
-    // Short name/uri so two full instructions fit one legacy tx; the point is the rollback.
-    const first = await registerItemIx({ index: 2, asset: a.publicKey, name: "a", uri: "u" });
-    const second = await registerItemIx({ index: 2, asset: b.publicKey, inscriptionSig: sigOf(501), name: "b", uri: "u" });
+    // Empty name/uri so two full instructions fit one legacy tx; the point is the rollback.
+    const first = await registerItemIx({ index: 2, asset: a.publicKey, name: "", uri: "" });
+    const second = await registerItemIx({ index: 2, asset: b.publicKey, inscriptionSig: sigOf(501), name: "", uri: "" });
     const tx = new Transaction().add(first, second);
     tx.feePayer = minterKp.publicKey;
     tx.recentBlockhash = (await connection.getLatestBlockhash()).blockhash;
@@ -406,7 +488,10 @@ async function main() {
     const acc = { admin: attackerKp.publicKey, registry: registryPda };
     await expectFail(program.methods.setFrozen(true).accountsStrict(acc).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker set_frozen");
     await expectFail(program.methods.rotateRegistrar(attackerKp.publicKey).accountsStrict(acc).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker rotate");
-    await expectFail(program.methods.setPrice(new BN(1), new BN(0), attackerKp.publicKey).accountsStrict(acc).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker set_price");
+    await expectFail(program.methods.setTreasury(attackerKp.publicKey).accountsStrict(acc).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker set_treasury");
+    await expectFail(program.methods.updatePhase(0, phaseCfg({ price: 1 })).accountsStrict(editAcc(attackerKp.publicKey)).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker update_phase");
+    await expectFail(program.methods.addPhase(phaseCfg({})).accountsStrict(editAcc(attackerKp.publicKey)).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker add_phase");
+    await expectFail(program.methods.removePhase(0).accountsStrict(editAcc(attackerKp.publicKey)).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker remove_phase");
   });
 
   await test("no external key can create an asset into the collection", async () => {
@@ -418,31 +503,37 @@ async function main() {
     );
   });
 
-  await test("set_price: price minus deposit to the creator, 5% of price to the platform, wrong treasuries rejected", async () => {
+  await test("phase price: price minus the rule deposit to the creator, 5% of price to the platform, a changed price is refused", async () => {
     const PRICE = 50_000_000;
-    const DEPOSIT = 10_000_000;
-    await expectFail(
-      program.methods.setPrice(new BN(PRICE), new BN(PRICE + 1), treasuryPk).accountsStrict({ admin: adminKp.publicKey, registry: registryPda }).rpc(),
-      "DepositOverPrice",
-      "deposit > price via set_price"
-    );
-    await program.methods.setPrice(new BN(PRICE), new BN(DEPOSIT), treasuryPk).accountsStrict({ admin: adminKp.publicKey, registry: registryPda }).rpc();
+    const setPrice = (price: number) => program.methods.updatePhase(0, phaseCfg({ price })).accountsStrict(editAcc(adminKp.publicKey)).rpc(CONF);
+    await setPrice(PRICE);
 
-    await expectFail(sendItem({ index: 5, asset: PublicKey.default, treasury: attackerKp.publicKey }, Keypair.generate()), "WrongTreasury", "treasury swap");
-    await expectFail(sendItem({ index: 5, asset: PublicKey.default, platformTreasury: attackerKp.publicKey }, Keypair.generate()), "WrongPlatformTreasury", "platform treasury swap");
+    await expectFail(sendItem({ index: 5, asset: PublicKey.default }, Keypair.generate()), "PriceChanged", "reserved at the old price");
+    await expectFail(sendItem({ index: 5, asset: PublicKey.default, expectedPrice: PRICE, treasury: attackerKp.publicKey }, Keypair.generate()), "WrongTreasury", "treasury swap");
+    await expectFail(sendItem({ index: 5, asset: PublicKey.default, expectedPrice: PRICE, platformTreasury: attackerKp.publicKey }, Keypair.generate()), "WrongPlatformTreasury", "platform treasury swap");
 
     const before = { treasury: await lamports(treasuryPk), platform: await lamports(PLATFORM_TREASURY), minter: await lamports(minterKp.publicKey) };
-    await sendItem({ index: 5, asset: PublicKey.default }, Keypair.generate());
+    await sendItem({ index: 5, asset: PublicKey.default, expectedPrice: PRICE }, Keypair.generate());
     const after = { treasury: await lamports(treasuryPk), platform: await lamports(PLATFORM_TREASURY), minter: await lamports(minterKp.publicKey) };
     const fee = (PRICE * PLATFORM_FEE_BPS) / 10_000;
-    assert.equal(after.treasury - before.treasury, PRICE - DEPOSIT, "creator gets price minus deposit");
+    assert.equal(after.treasury - before.treasury, PRICE - DEPOSIT_CAP, "creator gets price minus the deposit");
     assert.equal(after.platform - before.platform, fee, "platform gets bps of the full price");
-    assert.ok(before.minter - after.minter >= PRICE - DEPOSIT + fee, "minter paid both");
+    assert.ok(before.minter - after.minter >= PRICE - DEPOSIT_CAP + fee, "minter paid both");
 
-    await program.methods.setPrice(new BN(0), new BN(0), treasuryPk).accountsStrict({ admin: adminKp.publicKey, registry: registryPda }).rpc();
+    // below the cap the whole price is the deposit: nothing is due at mint
+    await setPrice(5_000_000);
+    const b1 = await lamports(treasuryPk);
+    await sendItem({ index: 3, asset: PublicKey.default, expectedPrice: 5_000_000 }, Keypair.generate());
+    assert.equal(await lamports(treasuryPk), b1, "price under the cap was fully pre-paid");
+
+    await setPrice(0);
     const b2 = await lamports(treasuryPk);
     await sendItem({ index: 6, asset: PublicKey.default }, Keypair.generate());
     assert.equal(await lamports(treasuryPk), b2, "price back to 0 moves nothing");
+
+    await program.methods.setTreasury(attackerKp.publicKey).accountsStrict({ admin: adminKp.publicKey, registry: registryPda }).rpc(CONF);
+    assert.equal(((await (program.account as any).registry.fetch(registryPda)) as any).treasury.toBase58(), attackerKp.publicKey.toBase58());
+    await program.methods.setTreasury(treasuryPk).accountsStrict({ admin: adminKp.publicKey, registry: registryPda }).rpc(CONF);
   });
 
   await test("name over 80 bytes and uri over 160 bytes rejected", async () => {
@@ -479,7 +570,7 @@ async function main() {
       "WrongAsset",
       "mismatched record and asset"
     );
-    await program.methods.updateAssetUri(NEW_URI).accountsStrict(acc(adminKp.publicKey, asset1.publicKey, inscriptionPda(sigOf(1)))).rpc({ commitment: "confirmed" });
+    await program.methods.updateAssetUri(NEW_URI).accountsStrict(acc(adminKp.publicKey, asset1.publicKey, inscriptionPda(sigOf(1)))).rpc(CONF);
     assert.equal(await waitAssetUri(asset1.publicKey, NEW_URI), NEW_URI);
     const asset = await fetchAssetV1(umi, umiPk(asset1.publicKey.toBase58()));
     assert.equal(asset.name, "Item #1", "name must never change");
@@ -498,7 +589,7 @@ async function main() {
   await test("update_collection_uri: admin only, uri changes", async () => {
     const NEW_URI = "https://gateway2.iqlabs.dev/nft/" + "C".repeat(88);
     await expectFail(program.methods.updateCollectionUri(NEW_URI).accountsStrict(collectionAcc(attackerKp.publicKey)).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker update_collection_uri");
-    await program.methods.updateCollectionUri(NEW_URI).accountsStrict(collectionAcc(adminKp.publicKey)).rpc({ commitment: "confirmed" });
+    await program.methods.updateCollectionUri(NEW_URI).accountsStrict(collectionAcc(adminKp.publicKey)).rpc(CONF);
     let colUri = "";
     for (let i = 0; i < 12 && colUri !== NEW_URI; i++) {
       colUri = (await fetchCollectionV1(umi, umiPk(collectionPk.toBase58()))).uri;
@@ -510,7 +601,7 @@ async function main() {
   await test("set_royalties: admin only, rewrites the Royalties plugin through the PDA", async () => {
     const creators = [{ address: ownerKp.publicKey, percentage: 100 }];
     await expectFail(program.methods.setRoyalties(750, creators).accountsStrict(collectionAcc(attackerKp.publicKey)).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker set_royalties");
-    await program.methods.setRoyalties(750, creators).accountsStrict(collectionAcc(adminKp.publicKey)).rpc({ commitment: "confirmed" });
+    await program.methods.setRoyalties(750, creators).accountsStrict(collectionAcc(adminKp.publicKey)).rpc(CONF);
     let bps = 0;
     for (let i = 0; i < 12 && bps !== 750; i++) {
       bps = (await fetchCollection(umi, umiPk(collectionPk.toBase58()))).royalties?.basisPoints ?? 0;
@@ -521,11 +612,140 @@ async function main() {
     assert.equal(col.royalties?.creators[0].address.toString(), ownerKp.publicKey.toBase58());
   });
 
+  // -- phases and gates --
+  const addPhase = async (o: Parameters<typeof phaseCfg>[0], registry = registryPda): Promise<number> => {
+    await program.methods.addPhase(phaseCfg(o)).accountsStrict(editAcc(adminKp.publicKey, registry)).rpc(CONF);
+    const ph: any = await (program.account as any).phases.fetch(phasesOf(registry));
+    return ph.phases[ph.phases.length - 1].id;
+  };
+  const other = Keypair.generate().publicKey;
+  let next = 9; // next free item index
+  let sigSeed = 2000;
+  const mint = (phaseId: number, o: Partial<ItemOpts> = {}) => {
+    const index = o.index ?? next;
+    return sendItem({ index, asset: PublicKey.default, inscriptionSig: sigOf(sigSeed++), phaseId, ...o }, Keypair.generate());
+  };
+
+  await test("merkle phase: bad proof and missing pass refused, listed wallet mints up to its limit, a pass is bound to its wallet", async () => {
+    const tree = merkle([ownerKp.publicKey, other, attackerKp.publicKey]);
+    const id = await addPhase({ perWallet: 1, gate: { merkle: { root: tree.root, listSig: sigOf(77) } } });
+    assert.equal(id, 1);
+    const pass = passOf(registryPda, id, ownerKp.publicKey);
+    await expectFail(mint(id), "PassMissing", "gated mint with no pass");
+    const outsider = Keypair.generate().publicKey;
+    await expectFail(claimPass(id, outsider, tree.proof(0)), "NotOnList", "wallet not on the list");
+    await expectFail(claimPass(id, ownerKp.publicKey, tree.proof(1)), "NotOnList", "someone else's proof");
+    await claimPass(id, ownerKp.publicKey, tree.proof(0));
+    await expectFail(claimPass(id, ownerKp.publicKey, tree.proof(0)), "already in use", "claim twice");
+    await expectFail(mint(id, { owner: other, pass }), "ConstraintSeeds", "pass of another wallet");
+    await mint(id, { pass });
+    next++;
+    assert.equal(((await (program.account as any).pass.fetch(pass)) as any).mints, 1);
+    await expectFail(mint(id, { pass }), "WalletLimitReached", "second mint over per_wallet 1");
+    const ph: any = await (program.account as any).phases.fetch(phasesOf(registryPda));
+    assert.equal(ph.phases.find((p: any) => p.id === id).minted, 1);
+  });
+
+  await test("open phase with a per-wallet limit counts through a pass claimed with no proof", async () => {
+    const id = await addPhase({ perWallet: 2 });
+    const pass = passOf(registryPda, id, ownerKp.publicKey);
+    await expectFail(mint(id), "PassMissing", "limited phase with no pass");
+    await claimPass(id, ownerKp.publicKey);
+    await mint(id, { pass });
+    next++;
+    await mint(id, { pass });
+    next++;
+    await expectFail(mint(id, { pass }), "WalletLimitReached", "third mint over per_wallet 2");
+  });
+
+  await test("phase window and phase supply are enforced", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const future = await addPhase({ startAt: now + 3600 });
+    await expectFail(mint(future), "PhaseNotActive", "before start");
+    await program.methods.updatePhase(future, phaseCfg({ endAt: now - 3600 })).accountsStrict(editAcc(adminKp.publicKey)).rpc(CONF);
+    await expectFail(mint(future), "PhaseNotActive", "after end");
+    await program.methods.updatePhase(future, phaseCfg({ maxMints: 1 })).accountsStrict(editAcc(adminKp.publicKey)).rpc(CONF);
+    await mint(future);
+    next++;
+    await expectFail(mint(future), "PhaseSoldOut", "over max_mints 1");
+    await expectFail(mint(99), "UnknownPhase", "no such phase");
+    await program.methods.removePhase(future).accountsStrict(editAcc(adminKp.publicKey)).rpc(CONF);
+    await expectFail(mint(future), "UnknownPhase", "removed phase");
+  });
+
+  await test("token gate: the wallet's balance must reach the minimum", async () => {
+    const gateMint = await createMint(connection, minterKp, minterKp.publicKey, null, 6, undefined, CONF);
+    const ata = await getOrCreateAssociatedTokenAccount(connection, minterKp, gateMint, ownerKp.publicKey, false, "confirmed", CONF);
+    const otherAta = await getOrCreateAssociatedTokenAccount(connection, minterKp, gateMint, other, false, "confirmed", CONF);
+    await mintTo(connection, minterKp, gateMint, ata.address, minterKp, 999, [], CONF);
+    await mintTo(connection, minterKp, gateMint, otherAta.address, minterKp, 5000, [], CONF);
+    await expectFail(
+      program.methods.addPhase(phaseCfg({ gate: { token: { mint: gateMint, minAmount: new BN(0) } } })).accountsStrict(editAcc(adminKp.publicKey)).rpc(),
+      "BadGate",
+      "token gate with min 0"
+    );
+    const id = await addPhase({ gate: { token: { mint: gateMint, minAmount: new BN(1000) } } });
+    await expectFail(claimPass(id, ownerKp.publicKey), "GateAccountsMissing", "no token account");
+    await expectFail(claimPass(id, ownerKp.publicKey, [], { token: ata.address }), "GateNotMet", "999 of 1000");
+    await expectFail(claimPass(id, ownerKp.publicKey, [], { token: otherAta.address }), "GateNotMet", "a whale's account, not this wallet's");
+    await mintTo(connection, minterKp, gateMint, ata.address, minterKp, 1, [], CONF);
+    await claimPass(id, ownerKp.publicKey, [], { token: ata.address });
+    await mint(id, { pass: passOf(registryPda, id, ownerKp.publicKey) });
+    next++;
+  });
+
+  await test("nft gate (Core): the wallet must own an asset of the gate collection", async () => {
+    const gateCol = generateSigner(umi);
+    await createCollectionV2(umi, { collection: gateCol, name: "Gate", uri: URI }).sendAndConfirm(umi);
+    const strayCol = generateSigner(umi);
+    await createCollectionV2(umi, { collection: strayCol, name: "Stray", uri: URI }).sendAndConfirm(umi);
+    const mk = async (collection: typeof gateCol, owner: PublicKey) => {
+      const a = generateSigner(umi);
+      await createV2(umi, { asset: a, collection: collection.publicKey, owner: umiPk(owner.toBase58()), name: "g", uri: URI }).sendAndConfirm(umi);
+      return toWeb3JsPublicKey(a.publicKey);
+    };
+    const mine = await mk(gateCol, ownerKp.publicKey);
+    const theirs = await mk(gateCol, other);
+    const stray = await mk(strayCol, ownerKp.publicKey);
+    const id = await addPhase({ gate: { nft: { collection: toWeb3JsPublicKey(gateCol.publicKey) } } });
+    await expectFail(claimPass(id, ownerKp.publicKey), "GateAccountsMissing", "no nft account");
+    await expectFail(claimPass(id, ownerKp.publicKey, [], { nft: theirs }), "GateNotMet", "an asset someone else owns");
+    await expectFail(claimPass(id, ownerKp.publicKey, [], { nft: stray }), "GateNotMet", "an asset of another collection");
+    await expectFail(claimPass(id, ownerKp.publicKey, [], { nft: collectionPk }), "GateNotMet", "an account that is no asset");
+    await claimPass(id, ownerKp.publicKey, [], { nft: mine });
+    await mint(id, { pass: passOf(registryPda, id, ownerKp.publicKey) });
+    next++;
+  });
+
+  await test("worst-case gated register_item (pass, 80-byte name, 160-byte uri) still fits a legacy transaction", async () => {
+    const id = await addPhase({ perWallet: 5 });
+    await claimPass(id, ownerKp.publicKey);
+    const { size } = await mint(id, { pass: passOf(registryPda, id, ownerKp.publicKey), name: "n".repeat(80), uri: URI_MAX });
+    next++;
+    console.log(`   worst-case gated tx size ${size} bytes`);
+    assert.ok(size <= 1232, `tx is ${size} bytes`);
+  });
+
+  await test("phase list: at most 8, never empty", async () => {
+    const pk = await newCollection("Phase limits", false);
+    const reg = registryOf(pk);
+    await initIx({ collection: pk, maxSupply: 3, price: 123 }).rpc();
+    await initPhases(reg);
+    const ph: any = await (program.account as any).phases.fetch(phasesOf(reg));
+    assert.equal(ph.phases[0].config.price.toNumber(), 123, "first phase takes the registry price");
+    await expectFail(program.methods.removePhase(0).accountsStrict(editAcc(adminKp.publicKey, reg)).rpc(), "LastPhase", "remove the only phase");
+    for (let i = 0; i < 7; i++) await addPhase({}, reg);
+    await expectFail(program.methods.addPhase(phaseCfg({})).accountsStrict(editAcc(adminKp.publicKey, reg)).rpc(), "TooManyPhases", "ninth phase");
+    await program.methods.removePhase(0).accountsStrict(editAcc(adminKp.publicKey, reg)).rpc(CONF);
+    assert.equal(await addPhase({}, reg), 8, "ids are never reused");
+  });
+
   // -- single NFTs: a registry with max_supply 0 --
   const singlePk = await newCollection("IQ6900 Inscriptions", false);
   const singleRegistry = registryOf(singlePk);
   await test("register_single: record only, 3 attributes, owner is the wallet; wrong registry kinds rejected", async () => {
     await initIx({ collection: singlePk, maxSupply: 0 }).rpc();
+    await expectFail(initPhases(singleRegistry), "NoPhasesOnSingle", "phases on a single registry");
     const assetKp = Keypair.generate();
     const sig = sigOf(700);
     const ix = await program.methods
@@ -542,6 +762,7 @@ async function main() {
         platformTreasury: PLATFORM_TREASURY,
         asset: assetKp.publicKey,
         mplCoreProgram: MPL_CORE,
+        ...NO_CURRENCY,
         systemProgram: SystemProgram.programId,
       })
       .instruction();
@@ -579,13 +800,14 @@ async function main() {
         platformTreasury: PLATFORM_TREASURY,
         asset: wrongAsset.publicKey,
         mplCoreProgram: MPL_CORE,
+        ...NO_CURRENCY,
         systemProgram: SystemProgram.programId,
       })
       .instruction();
     await expectFail(send(wrongKind, {}, wrongAsset), "NotASingleRegistry", "single into item registry");
     await expectFail(
       sendItem({ index: 1, asset: PublicKey.default, registry: singleRegistry, collection: singlePk, inscriptionSig: sigOf(702) }, Keypair.generate()),
-      "IndexOutOfRange",
+      "AccountNotInitialized",
       "item into single registry"
     );
   });

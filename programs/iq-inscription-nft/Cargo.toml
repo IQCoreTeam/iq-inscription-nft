@@ -22,6 +22,8 @@ anchor-spl = { version = "0.32.1", default-features = false, features = ["token"
 # Exact pin: 0.12.x targets the solana v3 crates and does not compile against
 # anchor 0.32; 0.10.x fails on borsh.
 mpl-core = "=0.11.2"
+# Already in the tree through anchor; named here for the allow-list Merkle tree.
+solana-sha256-hasher = "2.3.0"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

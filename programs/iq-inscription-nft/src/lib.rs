@@ -9,6 +9,8 @@
 //   - the collection authority is a PDA, so no key exists to forge membership
 //   - the price (minus the deposit paid at reservation) goes to the creator and
 //     the platform fee, a program constant, goes to the platform treasury
+//   - who may mint, when, how many and at what price: every collection has a
+//     Phases account, and register_item enforces the chosen phase
 //
 // What it deliberately does not enforce: that the inscription behind
 // inscription_sig holds the bytes recorded in the collection manifest. A program
@@ -22,7 +24,9 @@ use mpl_core::instructions::{
 };
 use mpl_core::types::{
     Attribute, Attributes, Creator, Plugin, PluginAuthorityPair, Royalties, RuleSet,
+    UpdateAuthority,
 };
+use solana_sha256_hasher::hashv;
 use anchor_spl::token_interface::{
     transfer_checked, Mint, TokenAccount, TokenInterface, TransferChecked,
 };
@@ -32,6 +36,14 @@ declare_id!("FCGhsCf5sMM7Z5APta1hi76WGTvrfMJnBr4QSR3w13Fu");
 const REGISTRY_SEED: &[u8] = b"registry";
 const INSCRIPTION_SEED: &[u8] = b"inscription";
 const COLLECTION_AUTH_SEED: &[u8] = b"collection-auth";
+const PHASES_SEED: &[u8] = b"phases";
+const PASS_SEED: &[u8] = b"pass";
+const MAX_PHASES: usize = 8;
+// The part of a SOL price paid to the creator at reservation, before the item
+// is inscribed. A rule, not a setting: deposit = min(cap, phase price). The
+// backend asks for the same amount, so a finished mint costs exactly the price.
+const DEPOSIT_CAP_LAMPORTS: u64 = 14_000_000;
+const TOKEN_METADATA_ID: Pubkey = pubkey!("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
 const MAX_NAME_BYTES: usize = 80;
 const MAX_URI_BYTES: usize = 160;
 const STD: &str = "iqnft-0.1";
@@ -51,7 +63,8 @@ pub mod iq_inscription_nft {
 
     // One registry per Core collection. The signer (the creator's burner in the
     // wizard) only pays; `admin` is passed explicitly so the creator's wallet,
-    // not the burner, holds set_price / set_frozen / set_royalties.
+    // not the burner, holds the phase / treasury / frozen / royalties controls.
+    // price_lamports is the price of the first phase, read once by init_phases.
     #[allow(clippy::too_many_arguments)]
     pub fn initialize_registry(
         ctx: Context<InitializeRegistry>,
@@ -62,14 +75,12 @@ pub mod iq_inscription_nft {
         registrar: Pubkey,
         admin: Pubkey,
         price_lamports: u64,
-        deposit_lamports: u64,
         treasury: Pubkey,
         // The mint the mint price is paid in. Pubkey::default() means native SOL
         // (the existing path). Any other mint routes the price through a
         // Token-2022 transfer to the treasury and platform token accounts.
         currency: Pubkey,
     ) -> Result<()> {
-        require!(deposit_lamports <= price_lamports, ErrorCode::DepositOverPrice);
         // The collection must already be under our PDA, otherwise the whole
         // "no key exists to forge membership" property is a lie.
         require_keys_eq!(
@@ -88,7 +99,7 @@ pub mod iq_inscription_nft {
         registry.max_supply = max_supply;
         registry.minted = 0;
         registry.price_lamports = price_lamports;
-        registry.deposit_lamports = deposit_lamports;
+        registry.deposit_lamports = 0;
         registry.manifest_hash = manifest_hash;
         registry.manifest_sig = manifest_sig;
         registry.shuffle_commit = shuffle_commit;
@@ -101,8 +112,14 @@ pub mod iq_inscription_nft {
     // Collection item: flip the index's bit + global inscription record + Core asset.
     // The minter account is the fee payer (the user's burner); the asset goes to
     // `owner` (the user's wallet).
+    // The phase decides the price and who may mint. expected_price is the price
+    // the minter reserved at: a price edited in between fails here instead of
+    // charging a different amount.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_item(
         ctx: Context<RegisterItem>,
+        phase_id: u8,
+        expected_price: u64,
         index: u32,
         content_hash: [u8; 32],
         inscription_sig: [u8; 64],
@@ -123,11 +140,30 @@ pub mod iq_inscription_nft {
         );
         require!(name.len() <= MAX_NAME_BYTES, ErrorCode::NameTooLong);
         require!(uri.len() <= MAX_URI_BYTES, ErrorCode::UriTooLong);
-        let price = registry.price_lamports;
-        let deposit = registry.deposit_lamports;
         let currency = registry.currency;
         let treasury_pk = registry.treasury;
         let collection = registry.collection;
+
+        let now = Clock::get()?.unix_timestamp;
+        let phase = ctx.accounts.phases.phase_mut(phase_id)?;
+        require!(now >= phase.start_at, ErrorCode::PhaseNotActive);
+        require!(phase.end_at == 0 || now <= phase.end_at, ErrorCode::PhaseNotActive);
+        require!(
+            phase.max_mints == 0 || phase.minted < phase.max_mints,
+            ErrorCode::PhaseSoldOut
+        );
+        require!(phase.price == expected_price, ErrorCode::PriceChanged);
+        let price = phase.price;
+        phase.minted = phase.minted.checked_add(1).unwrap();
+        let needs_pass = phase.per_wallet > 0 || !matches!(phase.gate, Gate::Open);
+        let per_wallet = phase.per_wallet;
+        match ctx.accounts.pass.as_mut() {
+            Some(pass) => {
+                require!(per_wallet == 0 || pass.mints < per_wallet, ErrorCode::WalletLimitReached);
+                pass.mints = pass.mints.checked_add(1).unwrap();
+            }
+            None => require!(!needs_pass, ErrorCode::PassMissing),
+        }
 
         // The "one token per number" mark. The runtime cannot know whether #57
         // exists, so the registry remembers: bit set means sold.
@@ -150,7 +186,7 @@ pub mod iq_inscription_nft {
         if currency == Pubkey::default() {
             // SOL: the deposit was pre-paid to the creator at reservation
             // (off-chain), so only the remainder of the price moves here.
-            let due = price.saturating_sub(deposit);
+            let due = price - price.min(DEPOSIT_CAP_LAMPORTS);
             pay_sol(
                 &ctx.accounts.system_program,
                 &ctx.accounts.minter,
@@ -293,17 +329,104 @@ pub mod iq_inscription_nft {
         Ok(())
     }
 
-    pub fn set_price(
-        ctx: Context<AdminOnly>,
-        price_lamports: u64,
-        deposit_lamports: u64,
-        treasury: Pubkey,
-    ) -> Result<()> {
-        require!(deposit_lamports <= price_lamports, ErrorCode::DepositOverPrice);
-        let registry = &mut ctx.accounts.registry;
-        registry.price_lamports = price_lamports;
-        registry.deposit_lamports = deposit_lamports;
-        registry.treasury = treasury;
+    pub fn set_treasury(ctx: Context<AdminOnly>, treasury: Pubkey) -> Result<()> {
+        ctx.accounts.registry.treasury = treasury;
+        Ok(())
+    }
+
+    // Permissionless: it only copies the registry price into one open phase, so
+    // any payer may run it (the deploy transaction for a new collection, us for
+    // the collections that predate phases).
+    pub fn init_phases(ctx: Context<InitPhases>) -> Result<()> {
+        let registry = &ctx.accounts.registry;
+        require!(registry.max_supply > 0, ErrorCode::NoPhasesOnSingle);
+        let phases = &mut ctx.accounts.phases;
+        phases.bump = ctx.bumps.phases;
+        phases.registry = registry.key();
+        phases.next_id = 1;
+        phases.phases = vec![Phase {
+            id: 0,
+            minted: 0,
+            config: PhaseConfig {
+                price: registry.price_lamports,
+                start_at: 0,
+                end_at: 0,
+                max_mints: 0,
+                per_wallet: 0,
+                gate: Gate::Open,
+            },
+        }];
+        Ok(())
+    }
+
+    pub fn add_phase(ctx: Context<EditPhases>, config: PhaseConfig) -> Result<()> {
+        config.validate()?;
+        let phases = &mut ctx.accounts.phases;
+        require!(phases.phases.len() < MAX_PHASES, ErrorCode::TooManyPhases);
+        let id = phases.next_id;
+        phases.next_id = id.checked_add(1).ok_or(ErrorCode::TooManyPhases)?;
+        phases.phases.push(Phase { id, minted: 0, config });
+        Ok(())
+    }
+
+    pub fn update_phase(ctx: Context<EditPhases>, id: u8, config: PhaseConfig) -> Result<()> {
+        config.validate()?;
+        ctx.accounts.phases.phase_mut(id)?.config = config;
+        Ok(())
+    }
+
+    pub fn remove_phase(ctx: Context<EditPhases>, id: u8) -> Result<()> {
+        let phases = &mut ctx.accounts.phases;
+        require!(phases.phases.len() > 1, ErrorCode::LastPhase);
+        let at = phases.phases.iter().position(|p| p.id == id).ok_or(ErrorCode::UnknownPhase)?;
+        phases.phases.remove(at);
+        Ok(())
+    }
+
+    // Proves `wallet` may mint in a gated phase and opens its mint counter. The
+    // gate is checked here, not in register_item, so the proof and the gate
+    // accounts never have to fit in the mint transaction.
+    pub fn claim_pass(ctx: Context<ClaimPass>, phase_id: u8, proof: Vec<[u8; 32]>) -> Result<()> {
+        let wallet = ctx.accounts.wallet.key();
+        match &ctx.accounts.phases.phase(phase_id)?.config.gate {
+            Gate::Open => {}
+            Gate::Merkle { root, .. } => {
+                require!(merkle_root(&wallet, &proof) == *root, ErrorCode::NotOnList);
+            }
+            Gate::Token { mint, min_amount } => {
+                let t = ctx.accounts.gate_token.as_ref().ok_or(ErrorCode::GateAccountsMissing)?;
+                require!(
+                    t.owner == wallet && t.mint == *mint && t.amount >= *min_amount,
+                    ErrorCode::GateNotMet
+                );
+            }
+            Gate::Nft { collection } => {
+                let a = ctx.accounts.gate_nft.as_ref().ok_or(ErrorCode::GateAccountsMissing)?;
+                if *a.owner == mpl_core::ID {
+                    let data = a.data.borrow();
+                    let asset = mpl_core::accounts::BaseAssetV1::from_bytes(&data)
+                        .map_err(|_| error!(ErrorCode::GateNotMet))?;
+                    require!(
+                        asset.owner == wallet
+                            && matches!(asset.update_authority, UpdateAuthority::Collection(c) if c == *collection),
+                        ErrorCode::GateNotMet
+                    );
+                } else {
+                    require_keys_eq!(*a.owner, TOKEN_METADATA_ID, ErrorCode::GateNotMet);
+                    let t = ctx.accounts.gate_token.as_ref().ok_or(ErrorCode::GateAccountsMissing)?;
+                    let data = a.data.borrow();
+                    require!(
+                        t.owner == wallet
+                            && t.amount >= 1
+                            && metadata_verified_collection(&data, &t.mint) == Some(*collection),
+                        ErrorCode::GateNotMet
+                    );
+                }
+            }
+        }
+        let pass = &mut ctx.accounts.pass;
+        pass.bump = ctx.bumps.pass;
+        pass.mints = 0;
         Ok(())
     }
 
@@ -556,6 +679,41 @@ fn create_asset<'info>(
     Ok(())
 }
 
+// Sorted-pair sha256 tree with domain bytes: leaf = H(0, wallet), node =
+// H(1, min, max). Sorting means a proof needs no left/right flags.
+fn merkle_root(wallet: &Pubkey, proof: &[[u8; 32]]) -> [u8; 32] {
+    let mut node = hashv(&[&[0u8], wallet.as_ref()]).to_bytes();
+    for sibling in proof {
+        let (a, b) = if node <= *sibling { (&node, sibling) } else { (sibling, &node) };
+        node = hashv(&[&[1u8], a, b]).to_bytes();
+    }
+    node
+}
+
+// The verified collection of a Token Metadata account for `mint`, read by hand
+// (the layout up to `collection` is three strings and two options) so the
+// program needs no mpl-token-metadata dependency.
+fn metadata_verified_collection(data: &[u8], mint: &Pubkey) -> Option<Pubkey> {
+    if data.get(33..65)? != mint.as_ref() {
+        return None;
+    }
+    let mut at = 65;
+    for _ in 0..3 {
+        at += 4 + u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
+    }
+    at += 2; // seller fee
+    if *data.get(at)? == 1 {
+        at += 4 + 34 * u32::from_le_bytes(data.get(at + 1..at + 5)?.try_into().ok()?) as usize;
+    }
+    at += 1 + 2; // creators tag, primary_sale_happened, is_mutable
+    at += 1 + *data.get(at)? as usize; // edition nonce
+    at += 1 + *data.get(at)? as usize; // token standard
+    if *data.get(at)? != 1 || *data.get(at + 1)? != 1 {
+        return None;
+    }
+    Some(Pubkey::new_from_array(data.get(at + 2..at + 34)?.try_into().ok()?))
+}
+
 fn collection_update_authority(collection: &UncheckedAccount) -> Result<Pubkey> {
     require_keys_eq!(
         *collection.owner,
@@ -635,6 +793,94 @@ impl Registry {
     }
 }
 
+// One per collection. A collection with no whitelist has a single open phase,
+// its public mint.
+#[account]
+pub struct Phases {
+    pub bump: u8,
+    pub registry: Pubkey,
+    pub next_id: u8,
+    pub phases: Vec<Phase>,
+}
+
+impl Phases {
+    pub const LEN: usize = 8 + 1 + 32 + 1 + 4 + MAX_PHASES * Phase::LEN;
+    fn phase(&self, id: u8) -> Result<&Phase> {
+        self.phases.iter().find(|p| p.id == id).ok_or(error!(ErrorCode::UnknownPhase))
+    }
+    fn phase_mut(&mut self, id: u8) -> Result<&mut Phase> {
+        self.phases.iter_mut().find(|p| p.id == id).ok_or(error!(ErrorCode::UnknownPhase))
+    }
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct Phase {
+    // Stable: Pass addresses contain it, so removing a phase never renumbers.
+    pub id: u8,
+    pub minted: u32,
+    pub config: PhaseConfig,
+}
+
+impl Phase {
+    pub const LEN: usize = 1 + 4 + PhaseConfig::LEN;
+}
+
+impl core::ops::Deref for Phase {
+    type Target = PhaseConfig;
+    fn deref(&self) -> &PhaseConfig {
+        &self.config
+    }
+}
+
+// What the creator sets. 0 means "no limit" for end_at, max_mints, per_wallet.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct PhaseConfig {
+    pub price: u64,
+    pub start_at: i64,
+    pub end_at: i64,
+    pub max_mints: u32,
+    pub per_wallet: u16,
+    pub gate: Gate,
+}
+
+impl PhaseConfig {
+    pub const LEN: usize = 8 + 8 + 8 + 4 + 2 + Gate::LEN;
+    fn validate(&self) -> Result<()> {
+        if let Gate::Token { min_amount, .. } = self.gate {
+            require!(min_amount > 0, ErrorCode::BadGate);
+        }
+        Ok(())
+    }
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub enum Gate {
+    Open,
+    // list_sig: the inscription holding the wallet list, so anyone can rebuild
+    // a proof without us.
+    Merkle { root: [u8; 32], list_sig: [u8; 64] },
+    Token { mint: Pubkey, min_amount: u64 },
+    // A Metaplex Core asset of this collection, or a Token Metadata NFT whose
+    // verified collection is this mint.
+    Nft { collection: Pubkey },
+}
+
+impl Gate {
+    pub const LEN: usize = 1 + 32 + 64;
+}
+
+// One per wallet per phase: how many that wallet minted there. For a gated
+// phase it is also the record that the gate was passed.
+#[account]
+pub struct Pass {
+    pub bump: u8,
+    pub mints: u16,
+}
+
+impl Pass {
+    pub const LEN: usize = 8 + 1 + 2;
+}
+
 // One per inscription, anywhere: the same C can never back two tokens. Also
 // the on-chain record of what that token is (its index and hashes), so a
 // collection can be enumerated from these without an indexer.
@@ -678,7 +924,7 @@ pub struct InitializeRegistry<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(index: u32, content_hash: [u8; 32], inscription_sig: [u8; 64])]
+#[instruction(phase_id: u8, expected_price: u64, index: u32, content_hash: [u8; 32], inscription_sig: [u8; 64])]
 pub struct RegisterItem<'info> {
     #[account(mut)]
     pub minter: Signer<'info>,
@@ -694,6 +940,17 @@ pub struct RegisterItem<'info> {
         bump = registry.bump
     )]
     pub registry: Account<'info, Registry>,
+
+    #[account(mut, seeds = [PHASES_SEED, registry.key().as_ref()], bump = phases.bump)]
+    pub phases: Box<Account<'info, Phases>>,
+
+    // Present when the phase is gated or limits mints per wallet.
+    #[account(
+        mut,
+        seeds = [PASS_SEED, registry.key().as_ref(), &[phase_id], owner.key().as_ref()],
+        bump = pass.bump
+    )]
+    pub pass: Option<Account<'info, Pass>>,
 
     #[account(
         init,
@@ -829,6 +1086,78 @@ pub struct AdminOnly<'info> {
 }
 
 #[derive(Accounts)]
+pub struct InitPhases<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(seeds = [REGISTRY_SEED, registry.collection.as_ref()], bump = registry.bump)]
+    pub registry: Account<'info, Registry>,
+
+    #[account(
+        init,
+        payer = payer,
+        space = Phases::LEN,
+        seeds = [PHASES_SEED, registry.key().as_ref()],
+        bump
+    )]
+    pub phases: Box<Account<'info, Phases>>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct EditPhases<'info> {
+    pub admin: Signer<'info>,
+
+    #[account(
+        seeds = [REGISTRY_SEED, registry.collection.as_ref()],
+        bump = registry.bump,
+        has_one = admin @ ErrorCode::UnauthorizedAdmin
+    )]
+    pub registry: Account<'info, Registry>,
+
+    #[account(mut, seeds = [PHASES_SEED, registry.key().as_ref()], bump = phases.bump)]
+    pub phases: Box<Account<'info, Phases>>,
+}
+
+#[derive(Accounts)]
+#[instruction(phase_id: u8)]
+pub struct ClaimPass<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: the wallet the pass is for; it will receive the asset. No
+    /// signature needed: a pass only lets this wallet be minted to.
+    pub wallet: UncheckedAccount<'info>,
+
+    #[account(seeds = [REGISTRY_SEED, registry.collection.as_ref()], bump = registry.bump)]
+    pub registry: Account<'info, Registry>,
+
+    #[account(seeds = [PHASES_SEED, registry.key().as_ref()], bump = phases.bump)]
+    pub phases: Box<Account<'info, Phases>>,
+
+    #[account(
+        init,
+        payer = payer,
+        space = Pass::LEN,
+        seeds = [PASS_SEED, registry.key().as_ref(), &[phase_id], wallet.key().as_ref()],
+        bump
+    )]
+    pub pass: Account<'info, Pass>,
+
+    /// CHECK: Nft gate only. A Core asset, or the Token Metadata account of the
+    /// NFT whose token account is gate_token. Owner and contents are checked in
+    /// the handler.
+    pub gate_nft: Option<UncheckedAccount<'info>>,
+
+    // Token gate: the wallet's account of the gate mint. Nft gate (Token
+    // Metadata): the wallet's account holding the NFT.
+    pub gate_token: Option<InterfaceAccount<'info, TokenAccount>>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct UpdateAssetUri<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
@@ -946,6 +1275,32 @@ pub enum ErrorCode {
     BadRegistryLayout,
     #[msg("registry is already migrated or has an unexpected size")]
     AlreadyMigratedOrBad,
+    #[msg("no phase with this id")]
+    UnknownPhase,
+    #[msg("the phase has not started or has ended")]
+    PhaseNotActive,
+    #[msg("the phase has no mints left")]
+    PhaseSoldOut,
+    #[msg("the phase price is not the price that was reserved")]
+    PriceChanged,
+    #[msg("this phase needs the wallet's pass account")]
+    PassMissing,
+    #[msg("the wallet reached its limit for this phase")]
+    WalletLimitReached,
+    #[msg("a collection can hold at most 8 phases")]
+    TooManyPhases,
+    #[msg("the last phase cannot be removed")]
+    LastPhase,
+    #[msg("a token gate needs a minimum amount above zero")]
+    BadGate,
+    #[msg("the wallet is not on this phase's list")]
+    NotOnList,
+    #[msg("the accounts this gate needs were not passed")]
+    GateAccountsMissing,
+    #[msg("the wallet does not meet this phase's gate")]
+    GateNotMet,
+    #[msg("single registries have no phases")]
+    NoPhasesOnSingle,
 }
 
 #[cfg(test)]
@@ -971,6 +1326,64 @@ mod tests {
             &(bitmap.len() as u32).to_le_bytes()
         ); // vec_len intact
         assert_eq!(&new[CURRENCY_CUT + 36..], &bitmap[..]); // bitmap byte-identical
+    }
+
+    // A real Token Metadata account (Mad Lads #4726, first 440 bytes, mainnet):
+    // the hand-written reader must find its verified collection, and nothing
+    // for another mint or a cut-off account.
+    #[test]
+    fn reads_verified_collection_of_real_metadata() {
+        let hex = "04153b9908f37c3be270a4701c9fcf2432fd5ab695081f6f304c3733eb7d07476916cc9f219cf7a3f7ce173287f7c0d4c1ebdc6435d03523ec2325667375d84941200000004d6164204c6164732023343732360000000000000000000000000000000000000a0000004d414400000000000000c800000068747470733a2f2f6d61646c6164732e73332e75732d776573742d322e616d617a6f6e6177732e636f6d2f6a736f6e2f343732362e6a736f6e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a4010102000000435ae4604a546138c2c94932f2b9733e838b4534dcaa86c13859d58d1b8945010100153b9908f37c3be270a4701c9fcf2432fd5ab695081f6f304c3733eb7d0747690164010101fd01040101fcb31b4ff9e6687beb35cb7c5dab19d32d67a68e57624ecbc30fb3ac1c5c085e000001000109";
+        let data: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let mint = pubkey!("2XzwPYjfmfL9hdVUPtrbbdv5xyPgHSPT4SwsfHebBGQY");
+        assert_eq!(
+            metadata_verified_collection(&data, &mint),
+            Some(pubkey!("J1S9H3QjnRtBbbuD4HjPV6RpRhwuk4zKbxsnCHuTgh9w"))
+        );
+        assert_eq!(metadata_verified_collection(&data, &Pubkey::default()), None);
+        assert_eq!(metadata_verified_collection(&data[..300], &mint), None);
+        // unverified collection flag
+        let mut unverified = data.clone();
+        unverified[401] = 0;
+        assert_eq!(metadata_verified_collection(&unverified, &mint), None);
+    }
+
+    #[test]
+    fn merkle_root_matches_a_two_leaf_tree() {
+        let (a, b) = (Pubkey::new_from_array([1; 32]), Pubkey::new_from_array([2; 32]));
+        let la = hashv(&[&[0u8], a.as_ref()]).to_bytes();
+        let lb = hashv(&[&[0u8], b.as_ref()]).to_bytes();
+        let (lo, hi) = if la <= lb { (la, lb) } else { (lb, la) };
+        let root = hashv(&[&[1u8], &lo, &hi]).to_bytes();
+        assert_eq!(merkle_root(&a, &[lb]), root);
+        assert_eq!(merkle_root(&b, &[la]), root);
+        assert_ne!(merkle_root(&a, &[la]), root);
+    }
+
+    #[test]
+    fn phases_account_holds_eight_full_phases() {
+        let full = Phases {
+            bump: 0,
+            registry: Pubkey::default(),
+            next_id: 8,
+            phases: (0..MAX_PHASES as u8)
+                .map(|id| Phase {
+                    id,
+                    minted: 0,
+                    config: PhaseConfig {
+                        price: 0,
+                        start_at: 0,
+                        end_at: 0,
+                        max_mints: 0,
+                        per_wallet: 0,
+                        gate: Gate::Merkle { root: [0; 32], list_sig: [0; 64] },
+                    },
+                })
+                .collect(),
+        };
+        assert_eq!(8 + full.try_to_vec().unwrap().len(), Phases::LEN);
     }
 
     // The insertion point must match where a fresh Registry writes currency:
