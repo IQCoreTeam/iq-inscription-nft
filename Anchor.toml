@@ -5,6 +5,10 @@ package_manager = "npm"
 resolution = true
 skip-lint = false
 
+# Deployable builds must be SBPF v3: both clusters refuse v0-v2 deployments
+# (SIMD-0500). `anchor build` still emits v0, good for the IDL and the localnet
+# tests only. For a binary to deploy:
+#   cargo-build-sbf --arch v3 --manifest-path programs/iq-inscription-nft/Cargo.toml
 [programs.localnet]
 iq_inscription_nft = "FCGhsCf5sMM7Z5APta1hi76WGTvrfMJnBr4QSR3w13Fu"
 
