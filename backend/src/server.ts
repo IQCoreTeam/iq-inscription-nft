@@ -9,8 +9,8 @@ import { PublicKey, Connection } from "@solana/web3.js";
 import { config } from "./config.ts";
 import { rarityOf } from "./rarity.ts";
 import { db, nowSec, type CollectionRow } from "./db.ts";
-import { getCollection, getItem, heldBy, listCollections, mintedIndices, publicView } from "./collections.ts";
-import { reserve, ReserveError } from "./allocator.ts";
+import { getCollection, getItem, heldBy, listCollections, mintedIndices, publicView, syncMintPhase } from "./collections.ts";
+import { checkPhaseAvailability, reserve, ReserveError } from "./allocator.ts";
 import { getReservation, markAwaitingSubmit, markCancelled, markLanded, markRejected, touchReservation } from "./reservations.ts";
 import { fetchRegistry, isMinted, royaltyBps } from "./program.ts";
 import { verifyItem, verifySingle } from "./verifier.ts";
@@ -86,6 +86,41 @@ app.get("/c/:slug", (c) => {
   const col = colFor(c);
   if (!col) return c.json({ error: "not found" }, 404);
   return c.json({ ...publicView(col), mintedIndices: mintedIndices(col.slug) });
+});
+
+// Live phase check used before sending a non-refundable reservation deposit:
+// reads on-chain phases, applies the reservationTtlSeconds expiry margin and
+// live phase reservation cap, and returns current price/deposit/treasury.
+app.get("/c/:slug/phase", async (c) => {
+  const col = colFor(c);
+  if (!col) return c.json({ error: "not found" }, 404);
+  if (col.max_supply === 0) return c.json({ open: false, reason: "this collection has no items to reserve" });
+  try {
+    const phase = await syncMintPhase(col);
+    if (!phase) {
+      return c.json({
+        open: false,
+        reason: "no open mint phase right now",
+        priceLamports: col.price_lamports,
+        depositLamports: col.deposit_lamports,
+        treasury: col.treasury,
+      });
+    }
+    const avail = checkPhaseAvailability(col, phase, nowSec());
+    return c.json({
+      open: avail.open,
+      ...(avail.open ? { remaining: avail.remaining } : { reason: avail.reason }),
+      phaseId: phase.id,
+      priceLamports: col.price_lamports,
+      depositLamports: col.deposit_lamports,
+      treasury: col.treasury,
+      startAt: phase.startAt,
+      endAt: phase.endAt,
+    });
+  } catch (e) {
+    console.error("[phase]", e);
+    return c.json({ error: "phase check failed" }, 503);
+  }
 });
 
 // Items are public before mint (the images sit on Arweave), so the page can

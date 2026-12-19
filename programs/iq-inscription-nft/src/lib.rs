@@ -146,8 +146,7 @@ pub mod iq_inscription_nft {
 
         let now = Clock::get()?.unix_timestamp;
         let phase = ctx.accounts.phases.phase_mut(phase_id)?;
-        require!(now >= phase.start_at, ErrorCode::PhaseNotActive);
-        require!(phase.end_at == 0 || now <= phase.end_at, ErrorCode::PhaseNotActive);
+        require!(phase.is_active(now), ErrorCode::PhaseNotActive);
         require!(
             phase.max_mints == 0 || phase.minted < phase.max_mints,
             ErrorCode::PhaseSoldOut
@@ -155,7 +154,7 @@ pub mod iq_inscription_nft {
         require!(phase.price == expected_price, ErrorCode::PriceChanged);
         let price = phase.price;
         phase.minted = phase.minted.checked_add(1).unwrap();
-        let needs_pass = phase.per_wallet > 0 || !matches!(phase.gate, Gate::Open);
+        let needs_pass = phase.needs_pass();
         let per_wallet = phase.per_wallet;
         match ctx.accounts.pass.as_mut() {
             Some(pass) => {
@@ -182,34 +181,38 @@ pub mod iq_inscription_nft {
         record.meta_sig = meta_sig;
 
         // Platform fee is on the full price, charged to the minter on top.
-        let fee = price.checked_mul(PLATFORM_FEE_BPS).unwrap() / 10_000;
-        if currency == Pubkey::default() {
-            // SOL: the deposit was pre-paid to the creator at reservation
-            // (off-chain), so only the remainder of the price moves here.
-            let due = price - price.min(DEPOSIT_CAP_LAMPORTS);
-            pay_sol(
-                &ctx.accounts.system_program,
-                &ctx.accounts.minter,
-                &ctx.accounts.treasury,
-                &ctx.accounts.platform_treasury,
-                due,
-                fee,
-            )?;
-        } else {
-            // SPL: the deposit stays in SOL (paid at reservation), so the full
-            // price moves in the collection's chosen token.
-            pay_spl(
-                ctx.accounts.token_program.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                ctx.accounts.currency_mint.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                &ctx.accounts.minter,
-                ctx.accounts.minter_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                ctx.accounts.treasury_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                ctx.accounts.platform_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                currency,
-                treasury_pk,
-                price,
-                fee,
-            )?;
+        // Skip payment account checks when price == 0 so free phases need no
+        // treasury or token accounts.
+        if price > 0 {
+            let fee = platform_fee(price);
+            if currency == Pubkey::default() {
+                // SOL: the deposit was pre-paid to the creator at reservation
+                // (off-chain), so only the remainder of the price moves here.
+                let due = price - price.min(DEPOSIT_CAP_LAMPORTS);
+                pay_sol(
+                    &ctx.accounts.system_program,
+                    &ctx.accounts.minter,
+                    ctx.accounts.treasury.as_ref().ok_or(ErrorCode::TreasuryAccountsMissing)?,
+                    ctx.accounts.platform_treasury.as_ref().ok_or(ErrorCode::TreasuryAccountsMissing)?,
+                    due,
+                    fee,
+                )?;
+            } else {
+                // SPL: the deposit stays in SOL (paid at reservation), so the full
+                // price moves in the collection's chosen token.
+                pay_spl(
+                    ctx.accounts.token_program.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    ctx.accounts.currency_mint.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    &ctx.accounts.minter,
+                    ctx.accounts.minter_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    ctx.accounts.treasury_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    ctx.accounts.platform_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    currency,
+                    treasury_pk,
+                    price,
+                    fee,
+                )?;
+            }
         }
 
         // On-chain identity, derived from args so it costs no transaction bytes:
@@ -270,29 +273,31 @@ pub mod iq_inscription_nft {
         let currency = registry.currency;
         let treasury_pk = registry.treasury;
         // No deposit on a single, so the full price moves here.
-        let fee = price.checked_mul(PLATFORM_FEE_BPS).unwrap() / 10_000;
-        if currency == Pubkey::default() {
-            pay_sol(
-                &ctx.accounts.system_program,
-                &ctx.accounts.minter,
-                &ctx.accounts.treasury,
-                &ctx.accounts.platform_treasury,
-                price,
-                fee,
-            )?;
-        } else {
-            pay_spl(
-                ctx.accounts.token_program.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                ctx.accounts.currency_mint.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                &ctx.accounts.minter,
-                ctx.accounts.minter_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                ctx.accounts.treasury_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                ctx.accounts.platform_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
-                currency,
-                treasury_pk,
-                price,
-                fee,
-            )?;
+        if price > 0 {
+            let fee = platform_fee(price);
+            if currency == Pubkey::default() {
+                pay_sol(
+                    &ctx.accounts.system_program,
+                    &ctx.accounts.minter,
+                    &ctx.accounts.treasury,
+                    &ctx.accounts.platform_treasury,
+                    price,
+                    fee,
+                )?;
+            } else {
+                pay_spl(
+                    ctx.accounts.token_program.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    ctx.accounts.currency_mint.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    &ctx.accounts.minter,
+                    ctx.accounts.minter_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    ctx.accounts.treasury_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    ctx.accounts.platform_token.as_ref().ok_or(ErrorCode::CurrencyAccountsMissing)?,
+                    currency,
+                    treasury_pk,
+                    price,
+                    fee,
+                )?;
+            }
         }
 
         let registry = &mut ctx.accounts.registry;
@@ -370,8 +375,9 @@ pub mod iq_inscription_nft {
     }
 
     pub fn update_phase(ctx: Context<EditPhases>, id: u8, config: PhaseConfig) -> Result<()> {
-        config.validate()?;
-        ctx.accounts.phases.phase_mut(id)?.config = config;
+        let phase = ctx.accounts.phases.phase_mut(id)?;
+        phase.config.check_update(&config)?;
+        phase.config = config;
         Ok(())
     }
 
@@ -387,8 +393,11 @@ pub mod iq_inscription_nft {
     // gate is checked here, not in register_item, so the proof and the gate
     // accounts never have to fit in the mint transaction.
     pub fn claim_pass(ctx: Context<ClaimPass>, phase_id: u8, proof: Vec<[u8; 32]>) -> Result<()> {
+        let phase = ctx.accounts.phases.phase(phase_id)?;
+        let now = Clock::get()?.unix_timestamp;
+        check_claimable(ctx.accounts.registry.frozen, &phase.config, now)?;
         let wallet = ctx.accounts.wallet.key();
-        match &ctx.accounts.phases.phase(phase_id)?.config.gate {
+        match &phase.config.gate {
             Gate::Open => {}
             Gate::Merkle { root, .. } => {
                 require!(merkle_root(&wallet, &proof) == *root, ErrorCode::NotOnList);
@@ -404,8 +413,7 @@ pub mod iq_inscription_nft {
                 let a = ctx.accounts.gate_nft.as_ref().ok_or(ErrorCode::GateAccountsMissing)?;
                 if *a.owner == mpl_core::ID {
                     let data = a.data.borrow();
-                    let asset = mpl_core::accounts::BaseAssetV1::from_bytes(&data)
-                        .map_err(|_| error!(ErrorCode::GateNotMet))?;
+                    let asset = parse_core_asset(&data)?;
                     require!(
                         asset.owner == wallet
                             && matches!(asset.update_authority, UpdateAuthority::Collection(c) if c == *collection),
@@ -416,9 +424,16 @@ pub mod iq_inscription_nft {
                     let t = ctx.accounts.gate_token.as_ref().ok_or(ErrorCode::GateAccountsMissing)?;
                     let data = a.data.borrow();
                     require!(
-                        t.owner == wallet
-                            && t.amount >= 1
-                            && metadata_verified_collection(&data, &t.mint) == Some(*collection),
+                        verify_token_metadata_nft(
+                            &a.key(),
+                            a.owner,
+                            &data,
+                            &t.mint,
+                            &t.owner,
+                            t.amount,
+                            &wallet,
+                            collection,
+                        ),
                         ErrorCode::GateNotMet
                     );
                 }
@@ -690,28 +705,108 @@ fn merkle_root(wallet: &Pubkey, proof: &[[u8; 32]]) -> [u8; 32] {
     node
 }
 
+const METADATA_V1_KEY: u8 = 4;
+
+// Compute the platform fee in u128 so large high-decimal SPL prices never
+// overflow u64 multiplication before dividing by 10_000.
+fn platform_fee(price: u64) -> u64 {
+    ((price as u128) * (PLATFORM_FEE_BPS as u128) / 10_000) as u64
+}
+
+fn check_claimable(frozen: bool, config: &PhaseConfig, now: i64) -> Result<()> {
+    require!(!frozen, ErrorCode::Frozen);
+    require!(config.needs_pass(), ErrorCode::PassNotNeeded);
+    require!(config.is_active(now), ErrorCode::PhaseNotActive);
+    Ok(())
+}
+
+fn token_metadata_pda(mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[b"metadata", TOKEN_METADATA_ID.as_ref(), mint.as_ref()],
+        &TOKEN_METADATA_ID,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_token_metadata_nft(
+    account_key: &Pubkey,
+    account_owner: &Pubkey,
+    data: &[u8],
+    token_mint: &Pubkey,
+    token_owner: &Pubkey,
+    token_amount: u64,
+    wallet: &Pubkey,
+    collection: &Pubkey,
+) -> bool {
+    *account_owner == TOKEN_METADATA_ID
+        && *account_key == token_metadata_pda(token_mint)
+        && token_owner == wallet
+        && token_amount >= 1
+        && metadata_verified_collection(data, token_mint) == Some(*collection)
+}
+
 // The verified collection of a Token Metadata account for `mint`, read by hand
 // (the layout up to `collection` is three strings and two options) so the
-// program needs no mpl-token-metadata dependency.
+// program needs no mpl-token-metadata dependency. Verifies Key::MetadataV1 (4)
+// and strict {0, 1} Option/bool tags so other TOKEN_METADATA_ID accounts cannot
+// spoof a Metadata layout.
 fn metadata_verified_collection(data: &[u8], mint: &Pubkey) -> Option<Pubkey> {
-    if data.get(33..65)? != mint.as_ref() {
+    if data.first() != Some(&METADATA_V1_KEY) || data.get(33..65)? != mint.as_ref() {
         return None;
     }
-    let mut at = 65;
+    let mut at: usize = 65;
     for _ in 0..3 {
-        at += 4 + u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
+        let len = u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize;
+        at = at.checked_add(4)?.checked_add(len)?;
     }
-    at += 2; // seller fee
-    if *data.get(at)? == 1 {
-        at += 4 + 34 * u32::from_le_bytes(data.get(at + 1..at + 5)?.try_into().ok()?) as usize;
+    at = at.checked_add(2)?; // seller fee
+    match *data.get(at)? {
+        0 => at = at.checked_add(1)?,
+        1 => {
+            let count = u32::from_le_bytes(
+                data.get(at.checked_add(1)?..at.checked_add(5)?)?.try_into().ok()?,
+            ) as usize;
+            at = at.checked_add(5)?.checked_add(count.checked_mul(34)?)?;
+        }
+        _ => return None,
     }
-    at += 1 + 2; // creators tag, primary_sale_happened, is_mutable
-    at += 1 + *data.get(at)? as usize; // edition nonce
-    at += 1 + *data.get(at)? as usize; // token standard
-    if *data.get(at)? != 1 || *data.get(at + 1)? != 1 {
+    // primary_sale_happened, is_mutable
+    if *data.get(at)? > 1 || *data.get(at.checked_add(1)?)? > 1 {
         return None;
     }
-    Some(Pubkey::new_from_array(data.get(at + 2..at + 34)?.try_into().ok()?))
+    at = at.checked_add(2)?;
+    // edition_nonce and token_standard
+    for _ in 0..2 {
+        match *data.get(at)? {
+            0 => at = at.checked_add(1)?,
+            1 => at = at.checked_add(2)?,
+            _ => return None,
+        }
+    }
+    if *data.get(at)? != 1 || *data.get(at.checked_add(1)?)? != 1 {
+        return None;
+    }
+    Some(Pubkey::new_from_array(
+        data.get(at.checked_add(2)?..at.checked_add(34)?)?.try_into().ok()?,
+    ))
+}
+
+fn parse_core_asset(data: &[u8]) -> Result<mpl_core::accounts::BaseAssetV1> {
+    let asset = mpl_core::accounts::BaseAssetV1::from_bytes(data)
+        .map_err(|_| error!(ErrorCode::GateNotMet))?;
+    require!(asset.key == mpl_core::types::Key::AssetV1, ErrorCode::GateNotMet);
+    Ok(asset)
+}
+
+fn parse_core_collection_authority(data: &[u8]) -> Result<Pubkey> {
+    let parsed = mpl_core::accounts::BaseCollectionV1::from_bytes(data)
+        .map_err(|_| error!(ErrorCode::CollectionNotUnderProgramAuthority))?;
+    require!(
+        parsed.key == mpl_core::types::Key::CollectionV1,
+        ErrorCode::CollectionNotUnderProgramAuthority
+    );
+    Ok(parsed.update_authority)
 }
 
 fn collection_update_authority(collection: &UncheckedAccount) -> Result<Pubkey> {
@@ -721,9 +816,7 @@ fn collection_update_authority(collection: &UncheckedAccount) -> Result<Pubkey> 
         ErrorCode::CollectionNotUnderProgramAuthority
     );
     let data = collection.data.borrow();
-    let parsed = mpl_core::accounts::BaseCollectionV1::from_bytes(&data)
-        .map_err(|_| error!(ErrorCode::CollectionNotUnderProgramAuthority))?;
-    Ok(parsed.update_authority)
+    parse_core_collection_authority(&data)
 }
 
 // Insert a zeroed 32-byte currency field (= Pubkey::default() = native SOL) at
@@ -851,9 +944,20 @@ impl PhaseConfig {
         }
         Ok(())
     }
+    fn needs_pass(&self) -> bool {
+        self.per_wallet > 0 || !matches!(self.gate, Gate::Open)
+    }
+    fn is_active(&self, now: i64) -> bool {
+        now >= self.start_at && (self.end_at == 0 || now <= self.end_at)
+    }
+    fn check_update(&self, next: &PhaseConfig) -> Result<()> {
+        next.validate()?;
+        require!(self.gate == next.gate, ErrorCode::GateImmutable);
+        Ok(())
+    }
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq)]
 pub enum Gate {
     Open,
     // list_sig: the inscription holding the wallet list, so anyone can rebuild
@@ -972,13 +1076,15 @@ pub struct RegisterItem<'info> {
     )]
     pub collection_auth: UncheckedAccount<'info>,
 
-    /// CHECK: must be the configured treasury; receives the price remainder.
+    // SOL payment only: omitted on SPL and free mints to stay under the
+    // 1232-byte legacy transaction limit.
+    /// CHECK: receives the SOL price remainder when currency is SOL and price > 0.
     #[account(mut, address = registry.treasury @ ErrorCode::WrongTreasury)]
-    pub treasury: UncheckedAccount<'info>,
+    pub treasury: Option<UncheckedAccount<'info>>,
 
-    /// CHECK: the program's fee receiver; receives the platform fee.
+    /// CHECK: receives the SOL platform fee when currency is SOL and price > 0.
     #[account(mut, address = PLATFORM_TREASURY @ ErrorCode::WrongPlatformTreasury)]
-    pub platform_treasury: UncheckedAccount<'info>,
+    pub platform_treasury: Option<UncheckedAccount<'info>>,
 
     #[account(mut)]
     pub asset: Signer<'info>,
@@ -1301,6 +1407,12 @@ pub enum ErrorCode {
     GateNotMet,
     #[msg("single registries have no phases")]
     NoPhasesOnSingle,
+    #[msg("a phase gate cannot be changed; remove and add a new phase instead")]
+    GateImmutable,
+    #[msg("this phase does not use a pass")]
+    PassNotNeeded,
+    #[msg("SOL treasury payment accounts are missing")]
+    TreasuryAccountsMissing,
 }
 
 #[cfg(test)]
@@ -1391,5 +1503,184 @@ mod tests {
     #[test]
     fn cut_matches_initialize_layout() {
         assert_eq!(CURRENCY_CUT, Registry::BASE_LEN - 32 - 4);
+    }
+
+    // Build a minimal valid MetadataV1 byte layout with empty strings and no creators.
+    fn minimal_metadata_v1(mint: &Pubkey, collection: &Pubkey, verified: bool) -> Vec<u8> {
+        let mut d = vec![METADATA_V1_KEY];
+        d.extend_from_slice(&[0u8; 32]); // update_authority
+        d.extend_from_slice(mint.as_ref());
+        d.extend_from_slice(&0u32.to_le_bytes()); // name ""
+        d.extend_from_slice(&0u32.to_le_bytes()); // symbol ""
+        d.extend_from_slice(&0u32.to_le_bytes()); // uri ""
+        d.extend_from_slice(&0u16.to_le_bytes()); // seller_fee_basis_points
+        d.push(0); // creators = None
+        d.push(0); // primary_sale_happened = false
+        d.push(1); // is_mutable = true
+        d.push(0); // edition_nonce = None
+        d.push(0); // token_standard = None
+        d.push(1); // collection = Some
+        d.push(u8::from(verified));
+        d.extend_from_slice(collection.as_ref());
+        d
+    }
+
+    #[test]
+    fn metadata_reader_rejects_forged_key_wrong_pda_and_bad_tags() {
+        let mint = Pubkey::new_from_array([11; 32]);
+        let collection = Pubkey::new_from_array([22; 32]);
+        let wallet = Pubkey::new_from_array([33; 32]);
+        let valid = minimal_metadata_v1(&mint, &collection, true);
+        let pda = token_metadata_pda(&mint);
+
+        assert_eq!(metadata_verified_collection(&valid, &mint), Some(collection));
+        assert!(verify_token_metadata_nft(
+            &pda,
+            &TOKEN_METADATA_ID,
+            &valid,
+            &mint,
+            &wallet,
+            1,
+            &wallet,
+            &collection,
+        ));
+
+        // Wrong PDA (e.g. an EditionMarkerV2 or unrelated TOKEN_METADATA_ID address) is rejected.
+        let wrong_pda = Pubkey::new_from_array([44; 32]);
+        assert!(!verify_token_metadata_nft(
+            &wrong_pda,
+            &TOKEN_METADATA_ID,
+            &valid,
+            &mint,
+            &wallet,
+            1,
+            &wallet,
+            &collection,
+        ));
+
+        // Forged EditionMarkerV2 (key = 13) with identical payload bytes is rejected.
+        let mut edition_marker = valid.clone();
+        edition_marker[0] = 13;
+        assert_eq!(metadata_verified_collection(&edition_marker, &mint), None);
+
+        // Invalid Option tag bytes (>= 2) in creators, edition_nonce, or token_standard are rejected.
+        // Layout offsets: 65 + 12 (3 empty strings) + 2 (seller_fee) = 79 (creators tag),
+        // 80 (primary_sale), 81 (is_mutable), 82 (edition_nonce tag), 83 (token_standard tag).
+        for offset in [79usize, 80, 81, 82, 83] {
+            let mut bad = valid.clone();
+            bad[offset] = 2;
+            assert_eq!(metadata_verified_collection(&bad, &mint), None, "offset {offset} must reject tag 2");
+        }
+    }
+
+    #[test]
+    fn core_parsers_require_exact_account_key() {
+        let owner = Pubkey::new_from_array([1; 32]);
+        let collection = Pubkey::new_from_array([2; 32]);
+        let authority = Pubkey::new_from_array([3; 32]);
+
+        let asset = mpl_core::accounts::BaseAssetV1 {
+            key: mpl_core::types::Key::AssetV1,
+            owner,
+            update_authority: UpdateAuthority::Collection(collection),
+            name: "a".to_string(),
+            uri: "u".to_string(),
+            seq: None,
+        };
+        let mut asset_bytes = borsh::to_vec(&asset).unwrap();
+        assert_eq!(parse_core_asset(&asset_bytes).unwrap().owner, owner);
+
+        // Swap the discriminator byte to Key::CollectionV1 (5) and Key::Uninitialized (0).
+        asset_bytes[0] = mpl_core::types::Key::CollectionV1 as u8;
+        assert_eq!(parse_core_asset(&asset_bytes).unwrap_err(), error!(ErrorCode::GateNotMet));
+        asset_bytes[0] = mpl_core::types::Key::Uninitialized as u8;
+        assert_eq!(parse_core_asset(&asset_bytes).unwrap_err(), error!(ErrorCode::GateNotMet));
+
+        let col = mpl_core::accounts::BaseCollectionV1 {
+            key: mpl_core::types::Key::CollectionV1,
+            update_authority: authority,
+            name: "c".to_string(),
+            uri: "u".to_string(),
+            num_minted: 0,
+            current_size: 0,
+        };
+        let mut col_bytes = borsh::to_vec(&col).unwrap();
+        assert_eq!(parse_core_collection_authority(&col_bytes).unwrap(), authority);
+
+        // Swap the discriminator byte to Key::AssetV1 (1): must be rejected as a collection.
+        col_bytes[0] = mpl_core::types::Key::AssetV1 as u8;
+        assert_eq!(
+            parse_core_collection_authority(&col_bytes).unwrap_err(),
+            error!(ErrorCode::CollectionNotUnderProgramAuthority)
+        );
+    }
+
+    #[test]
+    fn platform_fee_uses_u128_without_overflow() {
+        assert_eq!(platform_fee(0), 0);
+        assert_eq!(platform_fee(50_000_000), 2_500_000);
+        let overflow_boundary = u64::MAX / PLATFORM_FEE_BPS + 1;
+        assert_eq!(
+            platform_fee(overflow_boundary),
+            ((overflow_boundary as u128) * (PLATFORM_FEE_BPS as u128) / 10_000) as u64
+        );
+        assert_eq!(
+            platform_fee(u64::MAX),
+            ((u64::MAX as u128) * (PLATFORM_FEE_BPS as u128) / 10_000) as u64
+        );
+    }
+
+    #[test]
+    fn phase_gate_immutable_and_claim_pass_guarded() {
+        let open = PhaseConfig {
+            price: 100,
+            start_at: 100,
+            end_at: 200,
+            max_mints: 0,
+            per_wallet: 0,
+            gate: Gate::Open,
+        };
+        let merkle = PhaseConfig {
+            gate: Gate::Merkle { root: [1; 32], list_sig: [2; 64] },
+            ..open.clone()
+        };
+        let merkle_other = PhaseConfig {
+            gate: Gate::Merkle { root: [9; 32], list_sig: [2; 64] },
+            ..open.clone()
+        };
+        let token = PhaseConfig {
+            gate: Gate::Token { mint: Pubkey::new_from_array([5; 32]), min_amount: 10 },
+            ..open.clone()
+        };
+        let token_higher = PhaseConfig {
+            gate: Gate::Token { mint: Pubkey::new_from_array([5; 32]), min_amount: 20 },
+            ..open.clone()
+        };
+
+        // Updating price/window/limits while keeping the same gate is allowed.
+        let mut open_updated = open.clone();
+        open_updated.price = 500;
+        open_updated.per_wallet = 2;
+        assert!(open.check_update(&open_updated).is_ok());
+
+        // Changing gate variant or gate parameters is forbidden.
+        assert_eq!(open.check_update(&merkle).unwrap_err(), error!(ErrorCode::GateImmutable));
+        assert_eq!(merkle.check_update(&merkle_other).unwrap_err(), error!(ErrorCode::GateImmutable));
+        assert_eq!(token.check_update(&token_higher).unwrap_err(), error!(ErrorCode::GateImmutable));
+
+        // Unlimited Gate::Open rejects claim_pass.
+        assert_eq!(check_claimable(false, &open, 150).unwrap_err(), error!(ErrorCode::PassNotNeeded));
+        // Open with per_wallet > 0 or any gated phase allows claim_pass inside window when not frozen.
+        assert!(check_claimable(false, &open_updated, 150).is_ok());
+        assert!(check_claimable(false, &merkle, 100).is_ok());
+        assert!(check_claimable(false, &merkle, 200).is_ok());
+        // Frozen registry rejects claim_pass.
+        assert_eq!(check_claimable(true, &merkle, 150).unwrap_err(), error!(ErrorCode::Frozen));
+        // Outside [start_at, end_at] rejects claim_pass.
+        assert_eq!(check_claimable(false, &merkle, 99).unwrap_err(), error!(ErrorCode::PhaseNotActive));
+        assert_eq!(check_claimable(false, &merkle, 201).unwrap_err(), error!(ErrorCode::PhaseNotActive));
+        // end_at == 0 means no end time.
+        let open_ended = PhaseConfig { end_at: 0, ..merkle };
+        assert!(check_claimable(false, &open_ended, i64::MAX).is_ok());
     }
 }

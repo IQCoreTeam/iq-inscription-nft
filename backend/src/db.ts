@@ -134,21 +134,43 @@ CREATE TABLE IF NOT EXISTS listing (
 CREATE INDEX IF NOT EXISTS listing_slug_idx ON listing(slug, price ASC);
 `);
 
-// The live listing table predates listed_at.
-try { db.exec("ALTER TABLE listing ADD COLUMN listed_at INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* column already exists */ }
+export function migrateDb(database: Database): void {
+  // The live listing table predates listed_at.
+  try { database.exec("ALTER TABLE listing ADD COLUMN listed_at INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* column already exists */ }
 
-// Lightweight migrations for columns added after launch (idempotent; the live DB
-// predates them). logo_sig / banner_sig are the inscriptions of the collection
-// logo and banner, surfaced in collection.json and publicView.
-for (const col of ["logo_sig TEXT", "banner_sig TEXT", "last_mint_at INTEGER NOT NULL DEFAULT 0", "tensor_coll_id TEXT", "tensor_slug TEXT", "currency_mint TEXT"]) {
-  try { db.exec(`ALTER TABLE collection ADD COLUMN ${col}`); } catch (e) { /* column already exists */ }
+  // Lightweight migrations for columns added after launch (idempotent; the live DB
+  // predates them). logo_sig / banner_sig are the inscriptions of the collection
+  // logo and banner, surfaced in collection.json and publicView.
+  for (const col of ["logo_sig TEXT", "banner_sig TEXT", "last_mint_at INTEGER NOT NULL DEFAULT 0", "tensor_coll_id TEXT", "tensor_slug TEXT", "currency_mint TEXT"]) {
+    try { database.exec(`ALTER TABLE collection ADD COLUMN ${col}`); } catch (e) { /* column already exists */ }
+  }
+
+  // The phase a reservation mints in and the price it was quoted, so the co-signed
+  // mint names both and the program can refuse a price changed in between.
+  let addedReservationPrice = false;
+  for (const col of ["phase_id INTEGER NOT NULL DEFAULT 0", "price_lamports INTEGER NOT NULL DEFAULT 0"]) {
+    try {
+      database.exec(`ALTER TABLE reservation ADD COLUMN ${col}`);
+      if (col.startsWith("price_lamports ")) addedReservationPrice = true;
+    } catch (e) { /* column already exists */ }
+  }
+  if (addedReservationPrice) {
+    // Backfill in-flight reservations from their collection's price on upgrade
+    // so /mint co-signs with the real expected_price instead of 0 (PriceChanged).
+    database.exec(`
+      UPDATE reservation
+         SET price_lamports = COALESCE((SELECT c.price_lamports FROM collection c WHERE c.slug = reservation.slug), 0)
+       WHERE state IN ('reserved','awaiting_submit')
+    `);
+  }
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS res_phase_live_idx
+      ON reservation(slug, phase_id)
+      WHERE state IN ('reserved','awaiting_submit')
+  `);
 }
 
-// The phase a reservation mints in and the price it was quoted, so the co-signed
-// mint names both and the program can refuse a price changed in between.
-for (const col of ["phase_id INTEGER NOT NULL DEFAULT 0", "price_lamports INTEGER NOT NULL DEFAULT 0"]) {
-  try { db.exec(`ALTER TABLE reservation ADD COLUMN ${col}`); } catch (e) { /* column already exists */ }
-}
+migrateDb(db);
 
 export type CollectionRow = {
   slug: string;

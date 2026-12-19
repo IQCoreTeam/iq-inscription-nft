@@ -14,7 +14,7 @@ import { db, nowSec, type CollectionRow } from "./db.ts";
 import { config } from "./config.ts";
 import { getItem, permutationOf, syncMintPhase } from "./collections.ts";
 import { withConnection } from "./rpcpool.ts";
-import { fetchRegistry, isMinted } from "./program.ts";
+import { fetchRegistry, isMinted, type OnChainPhase } from "./program.ts";
 
 export class ReserveError extends Error {
   constructor(public status: number, message: string) {
@@ -32,6 +32,9 @@ const heldInCollection = db.query<{ n: number }, [string, string]>(
    AND (state IN ('reserved','awaiting_submit') OR (state = 'confirmed' AND inscription_sig IS NOT NULL))`
 );
 const onAllowlist = db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM allowlist WHERE slug = ? AND wallet = ?");
+const liveInPhase = db.query<{ n: number }, [string, number]>(
+  `SELECT COUNT(*) AS n FROM reservation WHERE slug = ? AND phase_id = ? AND state IN ('reserved','awaiting_submit')`
+);
 const depositUsed = db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM reservation WHERE deposit_sig = ?");
 const takeReturned = db.query<{ item_index: number }, [string]>(
   "SELECT item_index FROM returned WHERE slug = ? ORDER BY returned_at LIMIT 1"
@@ -69,6 +72,35 @@ function checkEligibility(c: CollectionRow, wallet: string): void {
   }
 }
 
+export type PhaseAvailability =
+  | { open: true; remaining: number | null }
+  | { open: false; status: 403 | 409; reason: string };
+
+// Check whether a phase has enough time left to finish inscribing and still
+// has capacity once live (reserved + awaiting_submit) holds are counted.
+export function checkPhaseAvailability(c: CollectionRow, phase: OnChainPhase, now: number): PhaseAvailability {
+  if (c.start_at && now < c.start_at) return { open: false, status: 403, reason: "mint has not started" };
+  if (c.end_at && now > c.end_at) return { open: false, status: 403, reason: "mint has ended" };
+  if (now < phase.startAt) return { open: false, status: 403, reason: "mint phase has not started" };
+  if (phase.endAt > 0 && now + config.reservationTtlSeconds > phase.endAt) {
+    return { open: false, status: 403, reason: "mint phase is ending too soon to complete a mint" };
+  }
+  if (phase.maxMints > 0) {
+    const live = liveInPhase.get(c.slug, phase.id)?.n ?? 0;
+    const remaining = phase.maxMints - phase.minted - live;
+    if (remaining <= 0) {
+      return { open: false, status: 409, reason: "phase sold out: every slot in this phase is reserved or minted" };
+    }
+    return { open: true, remaining };
+  }
+  return { open: true, remaining: null };
+}
+
+function assertPhaseReservable(c: CollectionRow, phase: OnChainPhase, now: number): void {
+  const avail = checkPhaseAvailability(c, phase, now);
+  if (!avail.open) throw new ReserveError(avail.status, avail.reason);
+}
+
 // The deposit transfer must be a landed system transfer burner -> treasury of at
 // least the configured amount, recent, and not already spent on a reservation.
 async function checkDeposit(c: CollectionRow, burner: string, depositSig: string | null): Promise<void> {
@@ -76,7 +108,7 @@ async function checkDeposit(c: CollectionRow, burner: string, depositSig: string
   if (!depositSig) throw new ReserveError(400, "depositSig required");
   if ((depositUsed.get(depositSig)?.n ?? 0) > 0) throw new ReserveError(409, "deposit already used");
   const tx = await withConnection(
-    (cn) => cn.getParsedTransaction(depositSig, { maxSupportedTransactionVersion: 0, commitment: "confirmed" }),
+    (cn) => cn.getParsedTransaction(depositSig, { maxSupportedTransactionVersion: 1, commitment: "confirmed" }),
     { retableOnNull: true }
   );
   if (!tx) throw new ReserveError(404, "deposit transaction not found");
@@ -104,6 +136,7 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
   // and c.deposit_lamports, which the deposit check below reads.
   const phase = await syncMintPhase(c);
   if (!phase) throw new ReserveError(403, "no open mint phase right now");
+  assertPhaseReservable(c, phase, nowSec());
   await checkDeposit(c, burner, depositSig);
 
   const permutation = permutationOf(c);
@@ -122,8 +155,10 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
     id = randomUUID();
     db.run("BEGIN IMMEDIATE");
     try {
-      // RPC awaits above can let another reservation consume this wallet's limit.
+      // RPC awaits above can let another reservation consume this wallet's limit
+      // or the remaining slots/time in this phase.
       checkEligibility(c, wallet);
+      assertPhaseReservable(c, phase, now);
       if (c.deposit_lamports && depositSig && (depositUsed.get(depositSig)?.n ?? 0) > 0) {
         throw new ReserveError(409, "deposit already used");
       }

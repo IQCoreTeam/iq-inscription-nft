@@ -11,6 +11,7 @@ import { publicKey as umiPk } from "@metaplex-foundation/umi";
 import { fetchAssetsByCollection, fetchCollection } from "@metaplex-foundation/mpl-core";
 import { config, idl, MPL_CORE } from "./config.ts";
 import { isSol, tokenProgramFor, ataFor, SOL_SENTINEL } from "./currencies.ts";
+import { withConnection } from "./rpcpool.ts";
 
 const connection = new Connection(config.rpcUrls[0], "confirmed");
 const provider = new anchor.AnchorProvider(connection, new anchor.Wallet(config.registrar), {
@@ -46,10 +47,10 @@ export const sigBytes = (base58: string): Uint8Array => {
 type Target = { collection: PublicKey; treasury: PublicKey; currencyMint?: string | null };
 
 // The optional SPL payment accounts for register_item / register_single. For a
-// SOL collection every one is null (the program takes the system-transfer path);
-// for a token collection they are the mint + the minter/treasury/platform ATAs.
-function splAccounts(currencyMint: string | null | undefined, treasury: PublicKey, minter: PublicKey) {
-  if (isSol(currencyMint)) {
+// SOL collection or a free mint (price === 0) every one is null; for a paid
+// token mint they are the mint + the minter/treasury/platform ATAs.
+function splAccounts(currencyMint: string | null | undefined, treasury: PublicKey, minter: PublicKey, price?: number) {
+  if (isSol(currencyMint) || price === 0) {
     return { currencyMint: null, minterToken: null, treasuryToken: null, platformToken: null, tokenProgram: null };
   }
   const mint = new PublicKey(currencyMint as string);
@@ -82,26 +83,30 @@ export function buildRegisterItemIx(t: Target, a: {
   minter: PublicKey;
   owner: PublicKey;
   asset: PublicKey;
+  pass?: PublicKey | null;
 }): Promise<TransactionInstruction> {
   const registry = registryOf(t.collection);
+  // SOL treasury accounts are omitted on SPL and free mints so SPL + Pass
+  // register_item transactions stay under the 1232-byte legacy tx limit.
+  const needSol = a.price > 0 && isSol(t.currencyMint);
   return program.methods
-    .registerItem(a.phaseId, new anchor.BN(a.price), a.index, Array.from(a.contentHash), Array.from(a.inscriptionSig), Array.from(a.metaSig), a.name, a.uri)
+    .registerItem(a.phaseId, new anchor.BN(String(a.price)), a.index, Array.from(a.contentHash), Array.from(a.inscriptionSig), Array.from(a.metaSig), a.name, a.uri)
     .accountsStrict({
       minter: a.minter,
       owner: a.owner,
       registrar: config.registrar.publicKey,
       registry,
       phases: phasesOf(registry),
-      pass: null,
+      pass: a.pass ?? null,
       inscriptionRecord: inscriptionPda(a.inscriptionSig),
       collection: t.collection,
       collectionAuth: collectionAuthOf(registry),
-      treasury: t.treasury,
-      platformTreasury: PLATFORM_TREASURY,
+      treasury: needSol ? t.treasury : null,
+      platformTreasury: needSol ? PLATFORM_TREASURY : null,
       asset: a.asset,
       mplCoreProgram: MPL_CORE,
       systemProgram: SystemProgram.programId,
-      ...splAccounts(t.currencyMint, t.treasury, a.minter),
+      ...splAccounts(t.currencyMint, t.treasury, a.minter, a.price),
     })
     .instruction();
 }
@@ -203,6 +208,7 @@ export type OnChainPhase = {
   id: number;
   minted: number;
   price: number;
+  priceRaw?: string;
   startAt: number;
   endAt: number; // 0 = no end
   maxMints: number; // 0 = no cap
@@ -210,14 +216,27 @@ export type OnChainPhase = {
   gate: "open" | "merkle" | "token" | "nft";
 };
 
+const MAX_SAFE_BI = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BI = BigInt(Number.MIN_SAFE_INTEGER);
+function bnToClampedInt(v: anchor.BN): number {
+  const bi = BigInt(v.toString());
+  if (bi > MAX_SAFE_BI) return Number.MAX_SAFE_INTEGER;
+  if (bi < MIN_SAFE_BI) return Number.MIN_SAFE_INTEGER;
+  return Number(bi);
+}
+
 export async function fetchPhases(registry: PublicKey): Promise<OnChainPhase[]> {
-  const acc: any = await (program.account as any).phases.fetch(phasesOf(registry), "confirmed");
+  const addr = phasesOf(registry);
+  const info = await withConnection((cn) => cn.getAccountInfo(addr, "confirmed"), { retableOnNull: true });
+  if (!info) throw new Error(`phases account ${addr.toBase58()} not found on chain`);
+  const acc: any = program.coder.accounts.decode("phases", info.data);
   return acc.phases.map((p: any) => ({
     id: p.id,
     minted: p.minted,
-    price: p.config.price.toNumber(),
-    startAt: p.config.startAt.toNumber(),
-    endAt: p.config.endAt.toNumber(),
+    price: Number(BigInt(p.config.price.toString())),
+    priceRaw: p.config.price.toString(),
+    startAt: bnToClampedInt(p.config.startAt),
+    endAt: bnToClampedInt(p.config.endAt),
     maxMints: p.config.maxMints,
     perWallet: p.config.perWallet,
     gate: Object.keys(p.config.gate)[0],

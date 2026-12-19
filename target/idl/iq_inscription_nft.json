@@ -558,12 +558,13 @@
         },
         {
           "name": "treasury",
-          "writable": true
+          "writable": true,
+          "optional": true
         },
         {
           "name": "platform_treasury",
           "writable": true,
-          "address": "EWNSTD8tikwqHMcRNuuNbZrnYJUiJdKq9UXLXSEU4wZ1"
+          "optional": true
         },
         {
           "name": "asset",
@@ -1657,6 +1658,21 @@
       "code": 6030,
       "name": "NoPhasesOnSingle",
       "msg": "single registries have no phases"
+    },
+    {
+      "code": 6031,
+      "name": "GateImmutable",
+      "msg": "a phase gate cannot be changed; remove and add a new phase instead"
+    },
+    {
+      "code": 6032,
+      "name": "PassNotNeeded",
+      "msg": "this phase does not use a pass"
+    },
+    {
+      "code": 6033,
+      "name": "TreasuryAccountsMissing",
+      "msg": "SOL treasury payment accounts are missing"
     }
   ],
   "types": [
