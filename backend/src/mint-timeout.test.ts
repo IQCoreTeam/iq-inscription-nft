@@ -87,7 +87,7 @@ test("Bun.serve boots cleanly with httpServerOptions", async () => {
 });
 
 test("config defaults and bounds validate VERIFY_READ_RPS, VERIFY_READ_CONCURRENCY, and MINT_HTTP_IDLE_SECONDS", () => {
-  expect(config.verificationReadSpeed).toEqual({ maxRps: 20, maxConcurrency: 5 });
+  expect(config.verificationReadSpeed).toEqual({ maxRps: 2, maxConcurrency: 5 });
   expect(config.mintHttpIdleSeconds).toBe(240);
 
   const custom = loadConfigWithEnv({

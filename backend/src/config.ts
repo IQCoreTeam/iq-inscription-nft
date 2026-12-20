@@ -56,9 +56,11 @@ function boundedInteger(name: string, fallback: number, minimum: number, maximum
 
 export const config = {
   port: Number(env("PORT", "8787")),
-  // Per-walk limits, not mutations of the SDK's process-global presets.
+  // Per-walk limits, not mutations of the SDK's process-global presets. The
+  // default is the rate these walks ran at before the limit became settable:
+  // they go to the primary RPC key, whose plan limit we have hit before.
   verificationReadSpeed: {
-    maxRps: boundedInteger("VERIFY_READ_RPS", 20, 1, 100),
+    maxRps: boundedInteger("VERIFY_READ_RPS", 2, 1, 100),
     maxConcurrency: boundedInteger("VERIFY_READ_CONCURRENCY", 5, 1, 20),
   },
   mintHttpIdleSeconds: boundedInteger("MINT_HTTP_IDLE_SECONDS", 240, 10, 240),
