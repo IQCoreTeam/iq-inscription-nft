@@ -13,6 +13,7 @@ import { markConfirmed } from "./reservations.ts";
 const liveForItem = db.query<{ id: string }, [string, number]>(
   `SELECT id FROM reservation WHERE slug = ? AND item_index = ? AND state IN ('reserved','awaiting_submit')`
 );
+const setTreasury = db.query("UPDATE collection SET treasury = ?2 WHERE slug = ?1");
 const countSlots = db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM slot WHERE slug = ?");
 
 export type ReconcileReport = { collections: number; slots: number; confirmed: number; divergent: string[] };
@@ -26,6 +27,8 @@ export async function reconcile(): Promise<ReconcileReport> {
     // not stop the mint mirror below.
     await syncMintPhase(c).catch((e) => console.error(`[reconciler] ${c.slug}: phases unreadable: ${e.message}`));
     const reg = await fetchRegistry(new PublicKey(c.registry));
+    // set_treasury moves the payee on chain; the deposit check reads this mirror.
+    if (reg.treasury !== c.treasury) setTreasury.run(c.slug, (c.treasury = reg.treasury));
     const sold = mintedIndicesOf(reg.bitmap, reg.maxSupply);
     for (const index of sold) {
       for (const r of liveForItem.all(c.slug, index)) {

@@ -11,6 +11,7 @@ import { publicKey as umiPk } from "@metaplex-foundation/umi";
 import { fetchAssetsByCollection, fetchCollection } from "@metaplex-foundation/mpl-core";
 import { config, idl, MPL_CORE } from "./config.ts";
 import { isSol, tokenProgramFor, ataFor, SOL_SENTINEL } from "./currencies.ts";
+import { withConnection } from "./rpcpool.ts";
 
 const connection = new Connection(config.rpcUrls[0], "confirmed");
 const provider = new anchor.AnchorProvider(connection, new anchor.Wallet(config.registrar), {
@@ -84,6 +85,7 @@ export function buildRegisterItemIx(t: Target, a: {
   asset: PublicKey;
 }): Promise<TransactionInstruction> {
   const registry = registryOf(t.collection);
+  const solPaid = a.price > 0 && isSol(t.currencyMint);
   return program.methods
     .registerItem(a.phaseId, new anchor.BN(a.price), a.index, Array.from(a.contentHash), Array.from(a.inscriptionSig), Array.from(a.metaSig), a.name, a.uri)
     .accountsStrict({
@@ -96,12 +98,15 @@ export function buildRegisterItemIx(t: Target, a: {
       inscriptionRecord: inscriptionPda(a.inscriptionSig),
       collection: t.collection,
       collectionAuth: collectionAuthOf(registry),
-      treasury: t.treasury,
-      platformTreasury: PLATFORM_TREASURY,
+      // The SOL payees only when SOL moves; the token accounts only when tokens do.
+      treasury: solPaid ? t.treasury : null,
+      platformTreasury: solPaid ? PLATFORM_TREASURY : null,
       asset: a.asset,
       mplCoreProgram: MPL_CORE,
       systemProgram: SystemProgram.programId,
-      ...splAccounts(t.currencyMint, t.treasury, a.minter),
+      ...splAccounts(a.price > 0 ? t.currencyMint : null, t.treasury, a.minter),
+      holderNft: null,
+      holderToken: null,
     })
     .instruction();
 }
@@ -211,7 +216,10 @@ export type OnChainPhase = {
 };
 
 export async function fetchPhases(registry: PublicKey): Promise<OnChainPhase[]> {
-  const acc: any = await (program.account as any).phases.fetch(phasesOf(registry), "confirmed");
+  // Through the rotating pool: this read sits on the reservation path.
+  const info = await withConnection((cn) => cn.getAccountInfo(phasesOf(registry), "confirmed"));
+  if (!info) throw new Error(`no phases account for registry ${registry.toBase58()}`);
+  const acc: any = program.coder.accounts.decode("phases", info.data);
   return acc.phases.map((p: any) => ({
     id: p.id,
     minted: p.minted,

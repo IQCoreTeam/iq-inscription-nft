@@ -3,7 +3,7 @@
 // client holds, the owner is the user's wallet. We add only the registrar
 // signature and return the rest for the client to complete.
 
-import { PublicKey, Transaction } from "@solana/web3.js";
+import { AddressLookupTableAccount, PublicKey, Transaction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { config } from "./config.ts";
 import { withConnection } from "./rpcpool.ts";
 import { buildRegisterItemIx, buildRegisterSingleIx, sigBytes } from "./program.ts";
@@ -12,8 +12,26 @@ import type { CollectionRow, ItemRow, ReservationRow } from "./db.ts";
 
 export type CoSigned = { transaction: string; lastValidBlockHeight: number };
 
+// The table only ever grows, so one read per process is enough.
+let lookupTable: AddressLookupTableAccount | null = null;
+async function loadLookupTable(): Promise<AddressLookupTableAccount> {
+  if (!lookupTable) {
+    const got = await withConnection((c) => c.getAddressLookupTable(config.lookupTable!, { commitment: "confirmed" }));
+    if (!got.value) throw new Error(`lookup table ${config.lookupTable!.toBase58()} not found on chain`);
+    lookupTable = got.value;
+  }
+  return lookupTable;
+}
+
 async function finish(ix: Awaited<ReturnType<typeof buildRegisterItemIx>>, feePayer: PublicKey): Promise<CoSigned> {
   const { blockhash, lastValidBlockHeight } = await withConnection((c) => c.getLatestBlockhash("confirmed"));
+  if (config.lookupTable) {
+    const message = new TransactionMessage({ payerKey: feePayer, recentBlockhash: blockhash, instructions: [ix] })
+      .compileToV0Message([await loadLookupTable()]);
+    const v0 = new VersionedTransaction(message);
+    v0.sign([config.registrar]);
+    return { transaction: Buffer.from(v0.serialize()).toString("base64"), lastValidBlockHeight };
+  }
   const tx = new Transaction().add(ix);
   tx.feePayer = feePayer;
   tx.recentBlockhash = blockhash;

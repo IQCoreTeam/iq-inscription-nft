@@ -9,8 +9,8 @@ import { PublicKey, Connection } from "@solana/web3.js";
 import { config } from "./config.ts";
 import { rarityOf } from "./rarity.ts";
 import { db, nowSec, type CollectionRow } from "./db.ts";
-import { getCollection, getItem, heldBy, listCollections, mintedIndices, publicView } from "./collections.ts";
-import { reserve, ReserveError } from "./allocator.ts";
+import { getCollection, getItem, heldBy, listCollections, mintedIndices, publicView, syncMintPhase } from "./collections.ts";
+import { phaseFull, reserve, ReserveError } from "./allocator.ts";
 import { getReservation, markAwaitingSubmit, markCancelled, markLanded, markRejected, touchReservation } from "./reservations.ts";
 import { fetchRegistry, isMinted, royaltyBps } from "./program.ts";
 import { verifyItem, verifySingle } from "./verifier.ts";
@@ -86,6 +86,23 @@ app.get("/c/:slug", (c) => {
   const col = colFor(c);
   if (!col) return c.json({ error: "not found" }, 404);
   return c.json({ ...publicView(col), mintedIndices: mintedIndices(col.slug) });
+});
+
+// What a mint costs right now, read from the chain's phase. The page asks
+// before it funds the burner and pays the deposit, so a closed or full phase or
+// a changed price is found out while nothing has been spent.
+app.get("/c/:slug/phase", async (c) => {
+  const col = colFor(c);
+  if (!col) return c.json({ error: "not found" }, 404);
+  if (col.max_supply === 0) return c.json({ open: false, reason: "this collection has no items to reserve" });
+  try {
+    const phase = await syncMintPhase(col);
+    const reason = phase ? phaseFull(col, phase) : "no open mint phase right now";
+    return c.json({ open: !reason, reason, priceLamports: col.price_lamports, depositLamports: col.deposit_lamports, treasury: col.treasury });
+  } catch (e) {
+    console.error("[phase]", e);
+    return c.json({ error: "phase check failed" }, 503);
+  }
 });
 
 // Items are public before mint (the images sit on Arweave), so the page can

@@ -146,9 +146,14 @@ for (const col of ["logo_sig TEXT", "banner_sig TEXT", "last_mint_at INTEGER NOT
 
 // The phase a reservation mints in and the price it was quoted, so the co-signed
 // mint names both and the program can refuse a price changed in between.
-for (const col of ["phase_id INTEGER NOT NULL DEFAULT 0", "price_lamports INTEGER NOT NULL DEFAULT 0"]) {
-  try { db.exec(`ALTER TABLE reservation ADD COLUMN ${col}`); } catch (e) { /* column already exists */ }
-}
+try {
+  db.exec("ALTER TABLE reservation ADD COLUMN phase_id INTEGER NOT NULL DEFAULT 0");
+  db.exec("ALTER TABLE reservation ADD COLUMN price_lamports INTEGER NOT NULL DEFAULT 0");
+  // First boot with the columns: a reservation still open was quoted its
+  // collection's price, and a 0 here would be refused on chain as a changed price.
+  db.exec(`UPDATE reservation SET price_lamports = (SELECT c.price_lamports FROM collection c WHERE c.slug = reservation.slug)
+           WHERE state IN ('reserved','awaiting_submit')`);
+} catch (e) { /* columns already exist */ }
 
 export type CollectionRow = {
   slug: string;

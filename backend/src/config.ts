@@ -55,6 +55,12 @@ export const config = {
   // The co-signer. Never the fee payer. File mode 0600, never in git.
   registrar: loadKeypair(env("REGISTRAR_KEYPAIR", "backend/.registrar.json")),
 
+  // Address lookup table holding the accounts every mint repeats (see
+  // scripts/create-lookup-table.ts). With it the co-signed mint is a v0
+  // transaction, which leaves room for a pass and the owner's holding accounts.
+  // Unset = legacy transactions.
+  lookupTable: env("LOOKUP_TABLE", "") ? new PublicKey(env("LOOKUP_TABLE")) : null,
+
   // Primary first. Rotation walks the list on 429/5xx. Never a user-supplied
   // endpoint: a hostile RPC could return a doctored transaction and walk a fake
   // inscription past the verifier. Default from the preset; RPC_URLS overrides.

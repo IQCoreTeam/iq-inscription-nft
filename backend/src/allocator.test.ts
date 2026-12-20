@@ -12,6 +12,14 @@ writeFileSync(process.env.REGISTRAR_KEYPAIR, JSON.stringify(Array.from(Keypair.g
 const { db, nowSec } = await import("./db.ts");
 const { recordCollection } = await import("./creator.ts");
 const { reserve } = await import("./allocator.ts");
+const { program, phasesOf } = await import("./program.ts");
+const BN = (await import("bn.js")).default;
+
+// The Phases account of a collection with its one open phase at `price`.
+async function openPhaseData(registry: Keypair["publicKey"], price: number): Promise<Buffer> {
+  const config = { price: new BN(price), startAt: new BN(0), endAt: new BN(0), maxMints: 0, perWallet: 0, gate: { open: {} } };
+  return program.coder.accounts.encode("phases", { bump: 255, registry, nextId: 1, phases: [{ id: 0, minted: 0, config }] });
+}
 
 function emptyRegistryData(maxSupply: number): Buffer {
   const bitmapLen = Math.ceil(maxSupply / 8);
@@ -29,7 +37,7 @@ test("checkDeposit requests maxSupportedTransactionVersion 1 for v1 deposit tran
   const registry = Keypair.generate().publicKey;
   const items = [{ index: 1, name: "Item 1", bytes: Buffer.alloc(0), mime: "image/png", template: {} }];
   recordCollection({
-    spec: { slug, name: "TxV1", symbol: "TXV1", description: "", price: 100, deposit: 100, royaltyBps: 0, sequential: true, currency: "SOL" },
+    spec: { slug, name: "TxV1", symbol: "TXV1", description: "", price: 100, royaltyBps: 0, sequential: true, currency: "SOL" },
     items,
     collectionPubkey: Keypair.generate().publicKey,
     registry,
@@ -68,8 +76,9 @@ test("checkDeposit requests maxSupportedTransactionVersion 1 for v1 deposit tran
       },
     } as any;
   });
-  const getAccountInfoSpy = spyOn(Connection.prototype, "getAccountInfo").mockImplementation(async () => ({
-    data: emptyRegistryData(1),
+  const phasesData = await openPhaseData(registry, 100);
+  const getAccountInfoSpy = spyOn(Connection.prototype, "getAccountInfo").mockImplementation(async (address: any) => ({
+    data: address.equals(phasesOf(registry)) ? phasesData : emptyRegistryData(1),
   }) as any);
 
   try {

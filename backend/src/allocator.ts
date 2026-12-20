@@ -14,7 +14,7 @@ import { db, nowSec, type CollectionRow } from "./db.ts";
 import { config } from "./config.ts";
 import { getItem, permutationOf, syncMintPhase } from "./collections.ts";
 import { withConnection } from "./rpcpool.ts";
-import { fetchRegistry, isMinted } from "./program.ts";
+import { fetchRegistry, isMinted, type OnChainPhase } from "./program.ts";
 
 export class ReserveError extends Error {
   constructor(public status: number, message: string) {
@@ -30,6 +30,9 @@ const heldInCollection = db.query<{ n: number }, [string, string]>(
   // inscription signature; it must not count against this requester's quota.
   `SELECT COUNT(*) AS n FROM reservation WHERE slug = ? AND wallet = ?
    AND (state IN ('reserved','awaiting_submit') OR (state = 'confirmed' AND inscription_sig IS NOT NULL))`
+);
+const liveInPhase = db.query<{ n: number }, [string, number]>(
+  `SELECT COUNT(*) AS n FROM reservation WHERE slug = ? AND phase_id = ? AND state IN ('reserved','awaiting_submit')`
 );
 const onAllowlist = db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM allowlist WHERE slug = ? AND wallet = ?");
 const depositUsed = db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM reservation WHERE deposit_sig = ?");
@@ -69,6 +72,17 @@ function checkEligibility(c: CollectionRow, wallet: string): void {
   }
 }
 
+// Why a phase cannot take one more reservation right now, or null if it can. A
+// reservation is a promise that the mint will be accepted, so it needs the
+// whole reservation window before the phase ends, and a free slot once the
+// reservations still in flight are counted. Otherwise the user pays the deposit
+// and the inscriptions and is refused on chain.
+export function phaseFull(c: CollectionRow, phase: OnChainPhase): string | null {
+  if (phase.endAt && nowSec() + config.reservationTtlSeconds > phase.endAt) return "the mint phase ends too soon to finish a mint";
+  if (phase.maxMints && phase.minted + (liveInPhase.get(c.slug, phase.id)?.n ?? 0) >= phase.maxMints) return "every mint in this phase is taken or reserved";
+  return null;
+}
+
 // The deposit transfer must be a landed system transfer burner -> treasury of at
 // least the configured amount, recent, and not already spent on a reservation.
 async function checkDeposit(c: CollectionRow, burner: string, depositSig: string | null): Promise<void> {
@@ -104,6 +118,8 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
   // and c.deposit_lamports, which the deposit check below reads.
   const phase = await syncMintPhase(c);
   if (!phase) throw new ReserveError(403, "no open mint phase right now");
+  const full = phaseFull(c, phase);
+  if (full) throw new ReserveError(409, full);
   await checkDeposit(c, burner, depositSig);
 
   const permutation = permutationOf(c);
@@ -122,8 +138,11 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
     id = randomUUID();
     db.run("BEGIN IMMEDIATE");
     try {
-      // RPC awaits above can let another reservation consume this wallet's limit.
+      // RPC awaits above can let another reservation consume this wallet's limit
+      // or the phase's last slot.
       checkEligibility(c, wallet);
+      const taken = phaseFull(c, phase);
+      if (taken) throw new ReserveError(409, taken);
       if (c.deposit_lamports && depositSig && (depositUsed.get(depositSig)?.n ?? 0) > 0) {
         throw new ReserveError(409, "deposit already used");
       }
