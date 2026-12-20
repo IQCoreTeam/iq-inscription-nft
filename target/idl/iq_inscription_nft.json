@@ -163,18 +163,6 @@
           "writable": true
         },
         {
-          "name": "gate_nft",
-          "docs": [
-            "NFT whose token account is gate_token. Owner and contents are checked in",
-            "the handler."
-          ],
-          "optional": true
-        },
-        {
-          "name": "gate_token",
-          "optional": true
-        },
-        {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
         }
@@ -558,11 +546,13 @@
         },
         {
           "name": "treasury",
-          "writable": true
+          "writable": true,
+          "optional": true
         },
         {
           "name": "platform_treasury",
           "writable": true,
+          "optional": true,
           "address": "EWNSTD8tikwqHMcRNuuNbZrnYJUiJdKq9UXLXSEU4wZ1"
         },
         {
@@ -595,6 +585,17 @@
         },
         {
           "name": "token_program",
+          "optional": true
+        },
+        {
+          "name": "holder_nft",
+          "docs": [
+            "in holder_token. Owner program and contents are checked in the handler."
+          ],
+          "optional": true
+        },
+        {
+          "name": "holder_token",
           "optional": true
         },
         {
@@ -1657,6 +1658,21 @@
       "code": 6030,
       "name": "NoPhasesOnSingle",
       "msg": "single registries have no phases"
+    },
+    {
+      "code": 6031,
+      "name": "GateImmutable",
+      "msg": "a phase's gate cannot be changed; remove the phase and add a new one"
+    },
+    {
+      "code": 6032,
+      "name": "PassNotNeeded",
+      "msg": "this phase needs no pass"
+    },
+    {
+      "code": 6033,
+      "name": "TreasuryAccountsMissing",
+      "msg": "the SOL payee accounts are missing"
     }
   ],
   "types": [

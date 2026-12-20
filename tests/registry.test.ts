@@ -29,7 +29,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
-import { createMint, getOrCreateAssociatedTokenAccount, mintTo } from "@solana/spl-token";
+import { burn, createMint, getOrCreateAssociatedTokenAccount, mintTo } from "@solana/spl-token";
+import { transferV1 } from "@metaplex-foundation/mpl-core";
+import { AddressLookupTableProgram, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -169,6 +171,9 @@ type ItemOpts = {
   phaseId?: number;
   expectedPrice?: number;
   pass?: PublicKey | null;
+  holderNft?: PublicKey | null;
+  holderToken?: PublicKey | null;
+  noSolPayees?: boolean;
 };
 
 function registerItemIx(o: ItemOpts): Promise<TransactionInstruction> {
@@ -186,17 +191,19 @@ function registerItemIx(o: ItemOpts): Promise<TransactionInstruction> {
       inscriptionRecord: inscriptionPda(sig),
       collection: o.collection ?? collectionPk,
       collectionAuth: authOf(registry),
-      treasury: o.treasury ?? treasuryPk,
-      platformTreasury: o.platformTreasury ?? PLATFORM_TREASURY,
+      treasury: o.noSolPayees ? null : o.treasury ?? treasuryPk,
+      platformTreasury: o.noSolPayees ? null : o.platformTreasury ?? PLATFORM_TREASURY,
       asset: o.asset,
       mplCoreProgram: MPL_CORE,
       ...NO_CURRENCY,
+      holderNft: o.holderNft ?? null,
+      holderToken: o.holderToken ?? null,
       systemProgram: SystemProgram.programId,
     })
     .instruction();
 }
 
-const claimPass = (phaseId: number, wallet: PublicKey, proof: number[][] = [], gate: { nft?: PublicKey; token?: PublicKey } = {}, registry = registryPda) =>
+const claimPass = (phaseId: number, wallet: PublicKey, proof: number[][] = [], registry = registryPda) =>
   program.methods
     .claimPass(phaseId, proof)
     .accountsStrict({
@@ -205,8 +212,6 @@ const claimPass = (phaseId: number, wallet: PublicKey, proof: number[][] = [], g
       registry,
       phases: phasesOf(registry),
       pass: passOf(registry, phaseId, wallet),
-      gateNft: gate.nft ?? null,
-      gateToken: gate.token ?? null,
       systemProgram: SystemProgram.programId,
     })
     .signers([minterKp])
@@ -440,9 +445,9 @@ async function main() {
   await test("duplicate index inside one transaction fails and rolls back", async () => {
     const a = Keypair.generate();
     const b = Keypair.generate();
-    // Empty name/uri so two full instructions fit one legacy tx; the point is the rollback.
-    const first = await registerItemIx({ index: 2, asset: a.publicKey, name: "", uri: "" });
-    const second = await registerItemIx({ index: 2, asset: b.publicKey, inscriptionSig: sigOf(501), name: "", uri: "" });
+    // Empty name/uri and no payees (the price is 0) so two full instructions fit one legacy tx; the point is the rollback.
+    const first = await registerItemIx({ index: 2, asset: a.publicKey, name: "", uri: "", noSolPayees: true });
+    const second = await registerItemIx({ index: 2, asset: b.publicKey, inscriptionSig: sigOf(501), name: "", uri: "", noSolPayees: true });
     const tx = new Transaction().add(first, second);
     tx.feePayer = minterKp.publicKey;
     tx.recentBlockhash = (await connection.getLatestBlockhash()).blockhash;
@@ -526,10 +531,11 @@ async function main() {
     await sendItem({ index: 3, asset: PublicKey.default, expectedPrice: 5_000_000 }, Keypair.generate());
     assert.equal(await lamports(treasuryPk), b1, "price under the cap was fully pre-paid");
 
+    await expectFail(sendItem({ index: 6, asset: PublicKey.default, expectedPrice: 5_000_000, noSolPayees: true }, Keypair.generate()), "TreasuryAccountsMissing", "paid SOL mint without the payees");
     await setPrice(0);
     const b2 = await lamports(treasuryPk);
-    await sendItem({ index: 6, asset: PublicKey.default }, Keypair.generate());
-    assert.equal(await lamports(treasuryPk), b2, "price back to 0 moves nothing");
+    await sendItem({ index: 6, asset: PublicKey.default, noSolPayees: true }, Keypair.generate());
+    assert.equal(await lamports(treasuryPk), b2, "a free mint moves nothing and needs no payee accounts");
 
     await program.methods.setTreasury(attackerKp.publicKey).accountsStrict({ admin: adminKp.publicKey, registry: registryPda }).rpc(CONF);
     assert.equal(((await (program.account as any).registry.fetch(registryPda)) as any).treasury.toBase58(), attackerKp.publicKey.toBase58());
@@ -644,6 +650,18 @@ async function main() {
     await expectFail(mint(id, { pass }), "WalletLimitReached", "second mint over per_wallet 1");
     const ph: any = await (program.account as any).phases.fetch(phasesOf(registryPda));
     assert.equal(ph.phases.find((p: any) => p.id === id).minted, 1);
+
+    // The list cannot be swapped under the passes already claimed; the rest can change.
+    const sameGate = { merkle: { root: tree.root, listSig: sigOf(77) } };
+    await expectFail(
+      program.methods.updatePhase(id, phaseCfg({ perWallet: 1, gate: { merkle: { root: merkle([other]).root, listSig: sigOf(77) } } })).accountsStrict(editAcc(adminKp.publicKey)).rpc(),
+      "GateImmutable",
+      "new root on an existing phase"
+    );
+    await expectFail(program.methods.updatePhase(id, phaseCfg({ perWallet: 1 })).accountsStrict(editAcc(adminKp.publicKey)).rpc(), "GateImmutable", "merkle to open");
+    await program.methods.updatePhase(id, phaseCfg({ perWallet: 2, gate: sameGate })).accountsStrict(editAcc(adminKp.publicKey)).rpc(CONF);
+    await mint(id, { pass });
+    next++;
   });
 
   await test("open phase with a per-wallet limit counts through a pass claimed with no proof", async () => {
@@ -673,7 +691,7 @@ async function main() {
     await expectFail(mint(future), "UnknownPhase", "removed phase");
   });
 
-  await test("token gate: the wallet's balance must reach the minimum", async () => {
+  await test("token gate: checked at every mint against what the wallet holds now", async () => {
     const gateMint = await createMint(connection, minterKp, minterKp.publicKey, null, 6, undefined, CONF);
     const ata = await getOrCreateAssociatedTokenAccount(connection, minterKp, gateMint, ownerKp.publicKey, false, "confirmed", CONF);
     const otherAta = await getOrCreateAssociatedTokenAccount(connection, minterKp, gateMint, other, false, "confirmed", CONF);
@@ -685,16 +703,19 @@ async function main() {
       "token gate with min 0"
     );
     const id = await addPhase({ gate: { token: { mint: gateMint, minAmount: new BN(1000) } } });
-    await expectFail(claimPass(id, ownerKp.publicKey), "GateAccountsMissing", "no token account");
-    await expectFail(claimPass(id, ownerKp.publicKey, [], { token: ata.address }), "GateNotMet", "999 of 1000");
-    await expectFail(claimPass(id, ownerKp.publicKey, [], { token: otherAta.address }), "GateNotMet", "a whale's account, not this wallet's");
+    await expectFail(claimPass(id, ownerKp.publicKey), "PassNotNeeded", "a token gate with no wallet limit has no pass");
+    await expectFail(mint(id), "GateAccountsMissing", "no token account");
+    await expectFail(mint(id, { holderToken: ata.address }), "GateNotMet", "999 of 1000");
+    await expectFail(mint(id, { holderToken: otherAta.address }), "GateNotMet", "a whale's account, not this wallet's");
     await mintTo(connection, minterKp, gateMint, ata.address, minterKp, 1, [], CONF);
-    await claimPass(id, ownerKp.publicKey, [], { token: ata.address });
-    await mint(id, { pass: passOf(registryPda, id, ownerKp.publicKey) });
+    await mint(id, { holderToken: ata.address });
     next++;
+    // the wallet lets go of the tokens: the next mint is refused
+    await burn(connection, minterKp, ata.address, gateMint, ownerKp, 1, [], CONF);
+    await expectFail(mint(id, { holderToken: ata.address }), "GateNotMet", "sold after the first mint");
   });
 
-  await test("nft gate (Core): the wallet must own an asset of the gate collection", async () => {
+  await test("nft gate (Core): checked at every mint, an asset that moved away stops counting", async () => {
     const gateCol = generateSigner(umi);
     await createCollectionV2(umi, { collection: gateCol, name: "Gate", uri: URI }).sendAndConfirm(umi);
     const strayCol = generateSigner(umi);
@@ -702,28 +723,62 @@ async function main() {
     const mk = async (collection: typeof gateCol, owner: PublicKey) => {
       const a = generateSigner(umi);
       await createV2(umi, { asset: a, collection: collection.publicKey, owner: umiPk(owner.toBase58()), name: "g", uri: URI }).sendAndConfirm(umi);
-      return toWeb3JsPublicKey(a.publicKey);
+      return a.publicKey;
     };
     const mine = await mk(gateCol, ownerKp.publicKey);
-    const theirs = await mk(gateCol, other);
-    const stray = await mk(strayCol, ownerKp.publicKey);
-    const id = await addPhase({ gate: { nft: { collection: toWeb3JsPublicKey(gateCol.publicKey) } } });
-    await expectFail(claimPass(id, ownerKp.publicKey), "GateAccountsMissing", "no nft account");
-    await expectFail(claimPass(id, ownerKp.publicKey, [], { nft: theirs }), "GateNotMet", "an asset someone else owns");
-    await expectFail(claimPass(id, ownerKp.publicKey, [], { nft: stray }), "GateNotMet", "an asset of another collection");
-    await expectFail(claimPass(id, ownerKp.publicKey, [], { nft: collectionPk }), "GateNotMet", "an account that is no asset");
-    await claimPass(id, ownerKp.publicKey, [], { nft: mine });
-    await mint(id, { pass: passOf(registryPda, id, ownerKp.publicKey) });
+    const theirs = toWeb3JsPublicKey(await mk(gateCol, other));
+    const stray = toWeb3JsPublicKey(await mk(strayCol, ownerKp.publicKey));
+    const minePk = toWeb3JsPublicKey(mine);
+    const gatePk = toWeb3JsPublicKey(gateCol.publicKey);
+    const id = await addPhase({ perWallet: 5, gate: { nft: { collection: gatePk } } });
+    const pass = passOf(registryPda, id, ownerKp.publicKey);
+    await claimPass(id, ownerKp.publicKey); // counter only: holding is not checked here
+    await expectFail(mint(id, { pass }), "GateAccountsMissing", "no nft account");
+    await expectFail(mint(id, { pass, holderNft: theirs }), "GateNotMet", "an asset someone else owns");
+    await expectFail(mint(id, { pass, holderNft: stray }), "GateNotMet", "an asset of another collection");
+    // a collection account is not an asset, even though its bytes parse as one
+    await expectFail(mint(id, { pass, holderNft: gatePk }), "GateNotMet", "the gate collection itself");
+    await mint(id, { pass, holderNft: minePk });
     next++;
+    // the wallet sends the asset away: its pass is still there, the gate is not met
+    const umiOwner = createUmi(connection.rpcEndpoint, { commitment: "confirmed" }).use(keypairIdentity(fromWeb3JsKeypair(ownerKp)));
+    const air = await connection.requestAirdrop(ownerKp.publicKey, 1_000_000_000);
+    await connection.confirmTransaction(air, "confirmed");
+    await transferV1(umiOwner, { asset: mine, collection: gateCol.publicKey, newOwner: umiPk(other.toBase58()) }).sendAndConfirm(umiOwner);
+    await expectFail(mint(id, { pass, holderNft: minePk }), "GateNotMet", "asset transferred after the first mint");
   });
 
-  await test("worst-case gated register_item (pass, 80-byte name, 160-byte uri) still fits a legacy transaction", async () => {
+  await test("worst-case register_item with a pass and both holder accounts fits a v0 transaction through the lookup table", async () => {
     const id = await addPhase({ perWallet: 5 });
     await claimPass(id, ownerKp.publicKey);
-    const { size } = await mint(id, { pass: passOf(registryPda, id, ownerKp.publicKey), name: "n".repeat(80), uri: URI_MAX });
+    const pass = passOf(registryPda, id, ownerKp.publicKey);
+    const slot = await connection.getSlot("finalized");
+    const [createIx, table] = AddressLookupTableProgram.createLookupTable({ authority: adminKp.publicKey, payer: adminKp.publicKey, recentSlot: slot });
+    const extendIx = AddressLookupTableProgram.extendLookupTable({
+      lookupTable: table, authority: adminKp.publicKey, payer: adminKp.publicKey,
+      addresses: [PROGRAM_ID, MPL_CORE, SystemProgram.programId, PLATFORM_TREASURY],
+    });
+    await provider.sendAndConfirm(new Transaction().add(createIx, extendIx), [], CONF);
+    await new Promise((r) => setTimeout(r, 1500)); // a table is usable one slot after it is extended
+    const lut = (await connection.getAddressLookupTable(table, { commitment: "confirmed" })).value!;
+    const assetKp = Keypair.generate();
+    const build = async (extra: Partial<ItemOpts>) => {
+      const ix = await registerItemIx({ index: next, asset: assetKp.publicKey, inscriptionSig: sigOf(sigSeed), phaseId: id, pass, name: "n".repeat(80), uri: URI_MAX, ...extra });
+      const msg = new TransactionMessage({ payerKey: minterKp.publicKey, recentBlockhash: (await connection.getLatestBlockhash("confirmed")).blockhash, instructions: [ix] }).compileToV0Message([lut]);
+      const tx = new VersionedTransaction(msg);
+      tx.sign([minterKp, assetKp, registrarKp]);
+      return tx;
+    };
+    // size only: two more accounts than any real SOL mint needs (a Token Metadata NFT gate)
+    const widest = (await build({ holderNft: Keypair.generate().publicKey, holderToken: Keypair.generate().publicKey })).serialize().length;
+    console.log(`   worst-case v0 tx with pass + 2 holder accounts ${widest} bytes`);
+    assert.ok(widest <= 1232, `tx is ${widest} bytes`);
+    // and the same shape without the holder accounts really lands as v0
+    const tx = await build({});
+    const sig = await connection.sendRawTransaction(tx.serialize());
+    await connection.confirmTransaction(sig, "confirmed");
+    sigSeed++;
     next++;
-    console.log(`   worst-case gated tx size ${size} bytes`);
-    assert.ok(size <= 1232, `tx is ${size} bytes`);
   });
 
   await test("phase list: at most 8, never empty", async () => {
