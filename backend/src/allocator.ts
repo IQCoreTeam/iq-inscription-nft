@@ -12,9 +12,10 @@ import { randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { db, nowSec, type CollectionRow } from "./db.ts";
 import { config } from "./config.ts";
-import { getItem, permutationOf, syncMintPhase } from "./collections.ts";
+import { getItem, mirrorPhasePrice, permutationOf } from "./collections.ts";
 import { withConnection } from "./rpcpool.ts";
-import { fetchRegistry, isMinted, type OnChainPhase } from "./program.ts";
+import { depositFor, fetchPhases, fetchRegistry, isMinted, type OnChainPhase } from "./program.ts";
+import { evaluatePhase, pickActivePhase } from "./phases.ts";
 
 export class ReserveError extends Error {
   constructor(public status: number, message: string) {
@@ -34,6 +35,9 @@ const heldInCollection = db.query<{ n: number }, [string, string]>(
 const liveInPhase = db.query<{ n: number }, [string, number]>(
   `SELECT COUNT(*) AS n FROM reservation WHERE slug = ? AND phase_id = ? AND state IN ('reserved','awaiting_submit')`
 );
+const liveInPhaseForWallet = db.query<{ n: number }, [string, number, string]>(
+  `SELECT COUNT(*) AS n FROM reservation WHERE slug = ? AND phase_id = ? AND wallet = ? AND state IN ('reserved','awaiting_submit')`
+);
 const onAllowlist = db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM allowlist WHERE slug = ? AND wallet = ?");
 const depositUsed = db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM reservation WHERE deposit_sig = ?");
 const takeReturned = db.query<{ item_index: number }, [string]>(
@@ -43,8 +47,8 @@ const deleteReturned = db.query("DELETE FROM returned WHERE slug = ? AND item_in
 const getCursor = db.query<{ cursor: number }, [string]>("SELECT cursor FROM collection WHERE slug = ?");
 const setCursor = db.query("UPDATE collection SET cursor = ?2 WHERE slug = ?1");
 const insertReservation = db.query(
-  `INSERT INTO reservation (id, slug, item_index, wallet, burner, deposit_sig, state, created_at, expires_at, phase_id, price_lamports)
-   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+  `INSERT INTO reservation (id, slug, item_index, wallet, burner, deposit_sig, state, created_at, expires_at, phase_id, price_lamports, holder_nft, holder_token)
+   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`
 );
 
 export type Reservation = {
@@ -55,6 +59,10 @@ export type Reservation = {
   imageSha256: string;
   imageMime: string;
   expiresAt: number;
+  phaseId: number;
+  priceLamports: number;
+  needsPass: boolean;
+  hasPass: boolean;
 };
 
 function checkEligibility(c: CollectionRow, wallet: string): void {
@@ -84,9 +92,9 @@ export function phaseFull(c: CollectionRow, phase: OnChainPhase): string | null 
 }
 
 // The deposit transfer must be a landed system transfer burner -> treasury of at
-// least the configured amount, recent, and not already spent on a reservation.
-async function checkDeposit(c: CollectionRow, burner: string, depositSig: string | null): Promise<void> {
-  if (c.deposit_lamports === 0) return;
+// least the phase's required deposit, recent, and not already spent.
+async function checkDeposit(c: CollectionRow, requiredDeposit: number, burner: string, depositSig: string | null): Promise<void> {
+  if (requiredDeposit === 0) return;
   if (!depositSig) throw new ReserveError(400, "depositSig required");
   if ((depositUsed.get(depositSig)?.n ?? 0) > 0) throw new ReserveError(409, "deposit already used");
   const tx = await withConnection(
@@ -103,24 +111,40 @@ async function checkDeposit(c: CollectionRow, burner: string, depositSig: string
       p?.type === "transfer" &&
       p.info.source === burner &&
       p.info.destination === c.treasury &&
-      Number(p.info.lamports) >= c.deposit_lamports
+      Number(p.info.lamports) >= requiredDeposit
     );
   });
-  if (!ok) throw new ReserveError(400, `deposit must transfer at least ${c.deposit_lamports} lamports from the burner to ${c.treasury}`);
+  if (!ok) throw new ReserveError(400, `deposit must transfer at least ${requiredDeposit} lamports from the burner to ${c.treasury}`);
 }
 
-export async function reserve(c: CollectionRow, wallet: string, burner: string, depositSig: string | null): Promise<Reservation> {
+export async function reserve(
+  c: CollectionRow,
+  wallet: string,
+  burner: string,
+  depositSig: string | null,
+  requestedPhaseId?: number | null
+): Promise<Reservation> {
   if (c.max_supply === 0) throw new ReserveError(400, "this collection has no items to reserve");
   new PublicKey(wallet);
   new PublicKey(burner);
   checkEligibility(c, wallet);
-  // The chain's phase decides the price; this also refreshes c.price_lamports
-  // and c.deposit_lamports, which the deposit check below reads.
-  const phase = await syncMintPhase(c);
-  if (!phase) throw new ReserveError(403, "no open mint phase right now");
-  const full = phaseFull(c, phase);
-  if (full) throw new ReserveError(409, full);
-  await checkDeposit(c, burner, depositSig);
+
+  const phases = await fetchPhases(new PublicKey(c.registry));
+  const evals = await Promise.all(phases.map((p) => evaluatePhase(c, p, wallet)));
+  const chosen = pickActivePhase(evals, requestedPhaseId);
+  if (!chosen) {
+    throw new ReserveError(404, requestedPhaseId != null ? `phase ${requestedPhaseId} not found` : "no mint phases configured");
+  }
+  const phase = phases.find((p) => p.id === chosen.id)!;
+  if (chosen.status === "sold_out" || (chosen.status === "ended" && chosen.reason?.includes("too soon"))) {
+    throw new ReserveError(409, chosen.reason ?? "phase cannot take a reservation");
+  }
+  if (!chosen.open || chosen.eligible === false) {
+    throw new ReserveError(403, chosen.reason ?? "wallet is not eligible for this mint phase");
+  }
+  if (phase.gate === "open") mirrorPhasePrice(c, phase);
+  const requiredDeposit = depositFor(phase.price, c.currency_mint);
+  await checkDeposit(c, requiredDeposit, burner, depositSig);
 
   const permutation = permutationOf(c);
   // The registry's minted bitmap is the chain's own sold list: one account read
@@ -143,7 +167,10 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
       checkEligibility(c, wallet);
       const taken = phaseFull(c, phase);
       if (taken) throw new ReserveError(409, taken);
-      if (c.deposit_lamports && depositSig && (depositUsed.get(depositSig)?.n ?? 0) > 0) {
+      if (phase.perWallet > 0 && chosen.walletMints + (liveInPhaseForWallet.get(c.slug, phase.id, wallet)?.n ?? 0) >= phase.perWallet) {
+        throw new ReserveError(403, `wallet already reached the ${phase.perWallet}-per-wallet limit for this phase`);
+      }
+      if (requiredDeposit && depositSig && (depositUsed.get(depositSig)?.n ?? 0) > 0) {
         throw new ReserveError(409, "deposit already used");
       }
       const returned = takeReturned.get(c.slug);
@@ -158,9 +185,21 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
       }
       minted = isMinted(bitmap, index);
       // A recovered mint predates this request. Only the usable item consumes its deposit.
-      insertReservation.run(id, c.slug, index, wallet, burner,
-        c.deposit_lamports && !minted ? depositSig : null,
-        minted ? "confirmed" : "reserved", now, expiresAt, phase.id, phase.price);
+      insertReservation.run(
+        id,
+        c.slug,
+        index,
+        wallet,
+        burner,
+        requiredDeposit && !minted ? depositSig : null,
+        minted ? "confirmed" : "reserved",
+        now,
+        expiresAt,
+        phase.id,
+        phase.price,
+        chosen.holderNft ?? null,
+        chosen.holderToken ?? null
+      );
       db.run("COMMIT");
     } catch (e) {
       db.run("ROLLBACK");
@@ -179,5 +218,9 @@ export async function reserve(c: CollectionRow, wallet: string, burner: string, 
     imageSha256: item.image_sha256,
     imageMime: item.image_mime,
     expiresAt,
+    phaseId: phase.id,
+    priceLamports: phase.price,
+    needsPass: phase.needsPass,
+    hasPass: chosen.hasPass,
   };
 }

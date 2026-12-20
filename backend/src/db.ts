@@ -155,6 +155,10 @@ try {
            WHERE state IN ('reserved','awaiting_submit')`);
 } catch (e) { /* columns already exist */ }
 
+for (const col of ["holder_nft TEXT", "holder_token TEXT"]) {
+  try { db.exec(`ALTER TABLE reservation ADD COLUMN ${col}`); } catch (e) { /* column already exists */ }
+}
+
 export type CollectionRow = {
   slug: string;
   core_collection: string;
@@ -213,6 +217,8 @@ export type ReservationRow = {
   expires_at: number;
   phase_id: number;
   price_lamports: number;
+  holder_nft: string | null;
+  holder_token: string | null;
 };
 
 export const nowSec = () => Math.floor(Date.now() / 1000);

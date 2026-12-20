@@ -74,23 +74,24 @@ export function ownersOf(slug: string): number {
   return ownersStmt.get(slug)?.n ?? 0;
 }
 
-// The phase a plain reservation mints in: live, open to everyone, supply left.
-// Gated and per-wallet phases need a pass and are not served here yet. The price
-// and its deposit are mirrored into the collection row (and `c`), which is what
-// the public view and the deposit check read.
+// Sync the collection's mirrored display price/deposit from an on-chain phase.
 const setPrice = db.query("UPDATE collection SET price_lamports = ?2, deposit_lamports = ?3 WHERE slug = ?1");
-export async function syncMintPhase(c: CollectionRow): Promise<OnChainPhase | null> {
-  const now = nowSec();
-  const phase = (await fetchPhases(new PublicKey(c.registry))).find(
-    (p) => p.gate === "open" && p.perWallet === 0 && now >= p.startAt && (p.endAt === 0 || now <= p.endAt) && (p.maxMints === 0 || p.minted < p.maxMints)
-  );
-  if (!phase) return null;
+export function mirrorPhasePrice(c: CollectionRow, phase: Pick<OnChainPhase, "price">): void {
   const deposit = depositFor(phase.price, c.currency_mint);
   if (c.price_lamports !== phase.price || c.deposit_lamports !== deposit) {
     setPrice.run(c.slug, phase.price, deposit);
     c.price_lamports = phase.price;
     c.deposit_lamports = deposit;
   }
+}
+
+export async function syncMintPhase(c: CollectionRow): Promise<OnChainPhase | null> {
+  const now = nowSec();
+  const phase = (await fetchPhases(new PublicKey(c.registry))).find(
+    (p) => p.gate === "open" && p.perWallet === 0 && now >= p.startAt && (p.endAt === 0 || now <= p.endAt) && (p.maxMints === 0 || p.minted < p.maxMints)
+  );
+  if (!phase) return null;
+  mirrorPhasePrice(c, phase);
   return phase;
 }
 

@@ -31,6 +31,12 @@ export function collectionAuthOf(registry: PublicKey): PublicKey {
 export function phasesOf(registry: PublicKey): PublicKey {
   return PublicKey.findProgramAddressSync([enc.encode("phases"), registry.toBuffer()], config.programId)[0];
 }
+export function passOf(registry: PublicKey, phaseId: number, wallet: PublicKey): PublicKey {
+  return PublicKey.findProgramAddressSync(
+    [enc.encode("pass"), registry.toBuffer(), Buffer.from([phaseId]), wallet.toBuffer()],
+    config.programId
+  )[0];
+}
 export function inscriptionPda(sig: Uint8Array): PublicKey {
   return PublicKey.findProgramAddressSync(
     [enc.encode("inscription"), Buffer.from(sig.slice(0, 32)), Buffer.from(sig.slice(32))],
@@ -83,6 +89,9 @@ export function buildRegisterItemIx(t: Target, a: {
   minter: PublicKey;
   owner: PublicKey;
   asset: PublicKey;
+  pass?: PublicKey | null;
+  holderNft?: PublicKey | null;
+  holderToken?: PublicKey | null;
 }): Promise<TransactionInstruction> {
   const registry = registryOf(t.collection);
   const solPaid = a.price > 0 && isSol(t.currencyMint);
@@ -94,7 +103,7 @@ export function buildRegisterItemIx(t: Target, a: {
       registrar: config.registrar.publicKey,
       registry,
       phases: phasesOf(registry),
-      pass: null,
+      pass: a.pass ?? null,
       inscriptionRecord: inscriptionPda(a.inscriptionSig),
       collection: t.collection,
       collectionAuth: collectionAuthOf(registry),
@@ -105,8 +114,8 @@ export function buildRegisterItemIx(t: Target, a: {
       mplCoreProgram: MPL_CORE,
       systemProgram: SystemProgram.programId,
       ...splAccounts(a.price > 0 ? t.currencyMint : null, t.treasury, a.minter),
-      holderNft: null,
-      holderToken: null,
+      holderNft: a.holderNft ?? null,
+      holderToken: a.holderToken ?? null,
     })
     .instruction();
 }
@@ -115,6 +124,90 @@ export function buildInitPhasesIx(registry: PublicKey, payer: PublicKey): Promis
   return program.methods
     .initPhases()
     .accountsStrict({ payer, registry, phases: phasesOf(registry), systemProgram: SystemProgram.programId })
+    .instruction();
+}
+
+export type PhaseConfigInput = {
+  price: number;
+  startAt?: number;
+  endAt?: number;
+  maxMints?: number;
+  perWallet?: number;
+  gate: "open" | "merkle" | "token" | "nft";
+  root?: string; // 64-char hex for merkle
+  listSig?: string; // base58 64-byte sig for merkle
+  mint?: string; // base58 pubkey for token gate
+  minAmount?: string | number; // raw integer u64 for token gate
+  collection?: string; // base58 pubkey for nft gate
+};
+
+export function toAnchorPhaseConfig(input: PhaseConfigInput) {
+  let gate: any;
+  if (input.gate === "open") {
+    gate = { open: {} };
+  } else if (input.gate === "merkle") {
+    if (!input.root || !/^[0-9a-fA-F]{64}$/.test(input.root)) throw new Error("merkle phase requires a 32-byte hex root");
+    if (!input.listSig) throw new Error("merkle phase requires a base58 listSig");
+    gate = { merkle: { root: Array.from(Buffer.from(input.root, "hex")), listSig: Array.from(sigBytes(input.listSig)) } };
+  } else if (input.gate === "token") {
+    if (!input.mint) throw new Error("token phase requires a mint pubkey");
+    const min = new anchor.BN(String(input.minAmount ?? "0"));
+    if (min.lten(0)) throw new Error("token phase requires minAmount > 0");
+    gate = { token: { mint: new PublicKey(input.mint), minAmount: min } };
+  } else if (input.gate === "nft") {
+    if (!input.collection) throw new Error("nft phase requires a collection pubkey");
+    gate = { nft: { collection: new PublicKey(input.collection) } };
+  } else {
+    throw new Error(`unknown gate ${String((input as any).gate)}`);
+  }
+  return {
+    price: new anchor.BN(Math.max(0, Math.floor(Number(input.price) || 0))),
+    startAt: new anchor.BN(Math.floor(Number(input.startAt) || 0)),
+    endAt: new anchor.BN(Math.floor(Number(input.endAt) || 0)),
+    maxMints: Math.max(0, Math.floor(Number(input.maxMints) || 0)),
+    perWallet: Math.max(0, Math.floor(Number(input.perWallet) || 0)),
+    gate,
+  };
+}
+
+export function buildAddPhaseIx(registry: PublicKey, admin: PublicKey, input: PhaseConfigInput): Promise<TransactionInstruction> {
+  return program.methods
+    .addPhase(toAnchorPhaseConfig(input))
+    .accountsStrict({ admin, registry, phases: phasesOf(registry) })
+    .instruction();
+}
+
+export function buildUpdatePhaseIx(registry: PublicKey, admin: PublicKey, id: number, input: PhaseConfigInput): Promise<TransactionInstruction> {
+  return program.methods
+    .updatePhase(id, toAnchorPhaseConfig(input))
+    .accountsStrict({ admin, registry, phases: phasesOf(registry) })
+    .instruction();
+}
+
+export function buildRemovePhaseIx(registry: PublicKey, admin: PublicKey, id: number): Promise<TransactionInstruction> {
+  return program.methods
+    .removePhase(id)
+    .accountsStrict({ admin, registry, phases: phasesOf(registry) })
+    .instruction();
+}
+
+export function buildClaimPassIx(a: {
+  payer: PublicKey;
+  wallet: PublicKey;
+  registry: PublicKey;
+  phaseId: number;
+  proof: number[][];
+}): Promise<TransactionInstruction> {
+  return program.methods
+    .claimPass(a.phaseId, a.proof)
+    .accountsStrict({
+      payer: a.payer,
+      wallet: a.wallet,
+      registry: a.registry,
+      phases: phasesOf(a.registry),
+      pass: passOf(a.registry, a.phaseId, a.wallet),
+      systemProgram: SystemProgram.programId,
+    })
     .instruction();
 }
 
@@ -213,23 +306,60 @@ export type OnChainPhase = {
   maxMints: number; // 0 = no cap
   perWallet: number; // 0 = unlimited
   gate: "open" | "merkle" | "token" | "nft";
+  needsPass: boolean;
+  merkle?: { root: string; listSig: string };
+  token?: { mint: string; minAmount: string };
+  nft?: { collection: string };
 };
+
+export async function fetchPass(
+  registry: PublicKey,
+  phaseId: number,
+  wallet: PublicKey
+): Promise<{ exists: boolean; mints: number }> {
+  const info = await withConnection((cn) => cn.getAccountInfo(passOf(registry, phaseId, wallet), "confirmed"));
+  if (!info || info.data.length < 11) return { exists: false, mints: 0 };
+  // Pass layout: 8 discriminator + 1 bump + 2 u16 LE mints.
+  return { exists: true, mints: info.data.readUInt16LE(9) };
+}
 
 export async function fetchPhases(registry: PublicKey): Promise<OnChainPhase[]> {
   // Through the rotating pool: this read sits on the reservation path.
   const info = await withConnection((cn) => cn.getAccountInfo(phasesOf(registry), "confirmed"));
   if (!info) throw new Error(`no phases account for registry ${registry.toBase58()}`);
   const acc: any = program.coder.accounts.decode("phases", info.data);
-  return acc.phases.map((p: any) => ({
-    id: p.id,
-    minted: p.minted,
-    price: p.config.price.toNumber(),
-    startAt: p.config.startAt.toNumber(),
-    endAt: p.config.endAt.toNumber(),
-    maxMints: p.config.maxMints,
-    perWallet: p.config.perWallet,
-    gate: Object.keys(p.config.gate)[0],
-  }));
+  return acc.phases.map((p: any) => {
+    const gate = Object.keys(p.config.gate)[0] as OnChainPhase["gate"];
+    const body = p.config.gate[gate];
+    const perWallet = Number(p.config.perWallet);
+    const base: OnChainPhase = {
+      id: p.id,
+      minted: p.minted,
+      price: p.config.price.toNumber(),
+      startAt: p.config.startAt.toNumber(),
+      endAt: p.config.endAt.toNumber(),
+      maxMints: p.config.maxMints,
+      perWallet,
+      gate,
+      needsPass: perWallet > 0 || gate === "merkle",
+    };
+    if (gate === "merkle" && body) {
+      base.merkle = {
+        root: Buffer.from(body.root).toString("hex"),
+        listSig: bs58.encode(Uint8Array.from(body.listSig)),
+      };
+    } else if (gate === "token" && body) {
+      base.token = {
+        mint: new PublicKey(body.mint).toBase58(),
+        minAmount: body.minAmount.toString(),
+      };
+    } else if (gate === "nft" && body) {
+      base.nft = {
+        collection: new PublicKey(body.collection).toBase58(),
+      };
+    }
+    return base;
+  });
 }
 
 export const isMinted = (bitmap: Uint8Array, index: number): boolean =>

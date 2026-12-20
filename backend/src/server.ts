@@ -5,16 +5,35 @@
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { createHash, randomBytes } from "node:crypto";
-import { PublicKey, Connection } from "@solana/web3.js";
+import { PublicKey, Connection, Transaction } from "@solana/web3.js";
 import { config } from "./config.ts";
 import { rarityOf } from "./rarity.ts";
-import { db, nowSec, type CollectionRow } from "./db.ts";
-import { getCollection, getItem, heldBy, listCollections, mintedIndices, publicView, syncMintPhase } from "./collections.ts";
-import { phaseFull, reserve, ReserveError } from "./allocator.ts";
+import { db, nowSec, type CollectionRow, type ReservationRow } from "./db.ts";
+import { getCollection, getItem, heldBy, listCollections, mintedIndices, mirrorPhasePrice, publicView } from "./collections.ts";
+import { reserve, ReserveError } from "./allocator.ts";
 import { getReservation, markAwaitingSubmit, markCancelled, markLanded, markRejected, touchReservation } from "./reservations.ts";
-import { fetchRegistry, isMinted, royaltyBps } from "./program.ts";
+import {
+  buildAddPhaseIx,
+  buildRemovePhaseIx,
+  buildUpdatePhaseIx,
+  fetchPass,
+  fetchPhases,
+  fetchRegistry,
+  isMinted,
+  passOf,
+  registryOf,
+  royaltyBps,
+  type PhaseConfigInput,
+} from "./program.ts";
+import {
+  evaluatePhase,
+  fetchVerifiedMerkleTree,
+  findHolderNftAccounts,
+  findHolderTokenAccount,
+  pickActivePhase,
+} from "./phases.ts";
 import { verifyItem, verifySingle } from "./verifier.ts";
-import { coSignRegisterItem, coSignRegisterSingle } from "./cosigner.ts";
+import { buildClaimPassTx, coSignRegisterItem, coSignRegisterSingle } from "./cosigner.ts";
 import { buildMetadata } from "./metadata.ts";
 import { validateItemIndices, stageCollection, uploadItems, finishStage, buildDeploy, recordCollection, deployCharge, buildCollectionJson, imgUrl, type DeploySpec, type StageItem, type ManifestItem, type Staged } from "./creator.ts";
 import { isAllowedCurrency, isSol, currencyList, currencyInfo, currencyIcon, refreshCurrencies } from "./currencies.ts";
@@ -88,20 +107,114 @@ app.get("/c/:slug", (c) => {
   return c.json({ ...publicView(col), mintedIndices: mintedIndices(col.slug) });
 });
 
-// What a mint costs right now, read from the chain's phase. The page asks
-// before it funds the burner and pays the deposit, so a closed or full phase or
-// a changed price is found out while nothing has been spent.
+// What phases exist on chain and whether the connected wallet qualifies right
+// now. Keeps the existing top-level shape (open, reason, priceLamports,
+// depositLamports, treasury) for older clients while adding phaseId, gate info,
+// pass status, and the full phases[] list for the whitelist UI.
 app.get("/c/:slug/phase", async (c) => {
   const col = colFor(c);
   if (!col) return c.json({ error: "not found" }, 404);
-  if (col.max_supply === 0) return c.json({ open: false, reason: "this collection has no items to reserve" });
+  if (col.max_supply === 0) return c.json({ open: false, reason: "this collection has no items to reserve", phases: [] });
+  const walletQ = c.req.query("wallet");
+  if (walletQ !== undefined && walletQ !== "" && !isPubkey(walletQ)) {
+    return c.json({ error: "wallet must be a base58 pubkey" }, 400);
+  }
+  const wallet = walletQ || null;
+  const phaseIdQ = c.req.query("phaseId");
+  const requestedPhaseId = phaseIdQ !== undefined && phaseIdQ !== "" ? Number(phaseIdQ) : null;
+  if (requestedPhaseId !== null && (!Number.isInteger(requestedPhaseId) || requestedPhaseId < 0 || requestedPhaseId > 255)) {
+    return c.json({ error: "phaseId must be an integer 0..255" }, 400);
+  }
   try {
-    const phase = await syncMintPhase(col);
-    const reason = phase ? phaseFull(col, phase) : "no open mint phase right now";
-    return c.json({ open: !reason, reason, priceLamports: col.price_lamports, depositLamports: col.deposit_lamports, treasury: col.treasury });
+    const onChain = await fetchPhases(new PublicKey(col.registry));
+    const evals = await Promise.all(onChain.map((p) => evaluatePhase(col, p, wallet)));
+    const active = pickActivePhase(evals, requestedPhaseId);
+    const openPublic = onChain.find((p) => p.gate === "open");
+    if (openPublic) mirrorPhasePrice(col, openPublic);
+    if (!active) {
+      return c.json({
+        open: false,
+        reason: requestedPhaseId !== null ? `phase ${requestedPhaseId} not found` : "no open mint phase right now",
+        priceLamports: col.price_lamports,
+        depositLamports: col.deposit_lamports,
+        treasury: col.treasury,
+        phaseId: null,
+        phases: evals,
+      });
+    }
+    return c.json({
+      open: active.open,
+      reason: active.reason,
+      priceLamports: active.priceLamports,
+      depositLamports: active.depositLamports,
+      treasury: col.treasury,
+      phaseId: active.id,
+      gate: active.gate,
+      gateInfo: active.gateInfo,
+      needsPass: active.needsPass,
+      hasPass: active.hasPass,
+      perWallet: active.perWallet,
+      walletMints: active.walletMints,
+      eligible: active.eligible,
+      phases: evals,
+    });
   } catch (e) {
     console.error("[phase]", e);
     return c.json({ error: "phase check failed" }, 503);
+  }
+});
+
+// Build an unsigned claim_pass transaction for a Merkle or per-wallet phase.
+// The burner (payer) signs and pays the small Pass rent with zero extra popup;
+// for a Merkle phase the backend loads the verified inscribed wallet list and
+// computes the proof against the on-chain root.
+app.post("/c/:slug/claim-pass", async (c) => {
+  const col = colFor(c);
+  if (!col) return c.json({ error: "not found" }, 404);
+  if (col.max_supply === 0) return c.json({ error: "single collections have no phases" }, 400);
+  const body = await c.req.json().catch(() => ({}));
+  if (!isPubkey(body.wallet)) return c.json({ error: "wallet must be a base58 pubkey" }, 400);
+  const payer = body.payer ? body.payer : body.wallet;
+  if (!isPubkey(payer)) return c.json({ error: "payer must be a base58 pubkey" }, 400);
+  const phaseId = Number(body.phaseId);
+  if (!Number.isInteger(phaseId) || phaseId < 0 || phaseId > 255) {
+    return c.json({ error: "phaseId must be an integer 0..255" }, 400);
+  }
+  try {
+    const registry = new PublicKey(col.registry);
+    const walletPk = new PublicKey(body.wallet);
+    const phases = await fetchPhases(registry);
+    const phase = phases.find((p) => p.id === phaseId);
+    if (!phase) return c.json({ error: `phase ${phaseId} not found` }, 404);
+    if (!phase.needsPass) return c.json({ error: "this phase does not require a pass" }, 400);
+    const now = nowSec();
+    if (phase.startAt && now < phase.startAt) return c.json({ error: "mint phase has not started yet" }, 403);
+    if (phase.endAt && now > phase.endAt) return c.json({ error: "mint phase has ended" }, 403);
+
+    const existing = await fetchPass(registry, phaseId, walletPk);
+    if (existing.exists) {
+      return c.json({ alreadyClaimed: true, pass: passOf(registry, phaseId, walletPk).toBase58(), mints: existing.mints });
+    }
+
+    let proof: number[][] = [];
+    if (phase.gate === "merkle" && phase.merkle) {
+      const tree = await fetchVerifiedMerkleTree(phase.merkle.listSig, phase.merkle.root);
+      const found = tree.proof(body.wallet);
+      if (!found) return c.json({ error: "wallet is not on the allowlist for this phase" }, 403);
+      proof = found;
+    }
+
+    const built = await buildClaimPassTx({
+      registry,
+      phaseId,
+      wallet: walletPk,
+      payer: new PublicKey(payer),
+      proof,
+    });
+    return c.json({ alreadyClaimed: false, ...built });
+  } catch (e) {
+    console.error("[claim-pass]", e);
+    return c.json({ error: e instanceof Error ? e.message : "claim-pass failed" }, 502);
   }
 });
 
@@ -149,8 +262,12 @@ app.post("/c/:slug/reserve", async (c) => {
   if (!col) return c.json({ error: "not found" }, 404);
   const body = await c.req.json().catch(() => ({}));
   if (!isPubkey(body.wallet) || !isPubkey(body.burner)) return c.json({ error: "wallet and burner must be base58 pubkeys" }, 400);
+  const phaseId = body.phaseId !== undefined && body.phaseId !== null ? Number(body.phaseId) : null;
+  if (phaseId !== null && (!Number.isInteger(phaseId) || phaseId < 0 || phaseId > 255)) {
+    return c.json({ error: "phaseId must be an integer 0..255" }, 400);
+  }
   try {
-    return c.json(await reserve(col, body.wallet, body.burner, typeof body.depositSig === "string" ? body.depositSig : null));
+    return c.json(await reserve(col, body.wallet, body.burner, typeof body.depositSig === "string" ? body.depositSig : null, phaseId));
   } catch (e) {
     if (e instanceof ReserveError) return c.json({ error: e.message }, e.status as any);
     console.error("[reserve]", e);
@@ -187,6 +304,42 @@ app.get("/c/:slug/json/:index", (c) => {
   return c.body(buildMetadata(col, item, sig), 200, { "content-type": "application/json" });
 });
 
+// Resolve the pass + live holding accounts needed by register_item for r.phase_id.
+async function resolveGateForMint(
+  col: CollectionRow,
+  r: ReservationRow
+): Promise<{ pass: PublicKey | null; holderNft: PublicKey | null; holderToken: PublicKey | null }> {
+  const registry = new PublicKey(col.registry);
+  const owner = new PublicKey(r.wallet);
+  const phases = await fetchPhases(registry);
+  const phase = phases.find((p) => p.id === r.phase_id);
+  if (!phase) throw new ReserveError(409, `phase ${r.phase_id} no longer exists on chain`);
+
+  let pass: PublicKey | null = null;
+  if (phase.needsPass) {
+    const found = await fetchPass(registry, phase.id, owner);
+    if (!found.exists) throw new ReserveError(409, "mint pass not claimed yet; call /claim-pass first");
+    if (phase.perWallet > 0 && found.mints >= phase.perWallet) {
+      throw new ReserveError(403, `wallet already reached the ${phase.perWallet}-per-wallet limit for this phase`);
+    }
+    pass = passOf(registry, phase.id, owner);
+  }
+
+  let holderNft: PublicKey | null = null;
+  let holderToken: PublicKey | null = null;
+  if (phase.gate === "token" && phase.token) {
+    const held = await findHolderTokenAccount(owner, new PublicKey(phase.token.mint), BigInt(phase.token.minAmount));
+    if (!held) throw new ReserveError(403, "wallet no longer holds the required token balance for this phase");
+    holderToken = held.account;
+  } else if (phase.gate === "nft" && phase.nft) {
+    const held = await findHolderNftAccounts(owner, new PublicKey(phase.nft.collection));
+    if (!held) throw new ReserveError(403, "wallet no longer holds an NFT from the required collection");
+    holderNft = held.holderNft;
+    holderToken = held.holderToken;
+  }
+  return { pass, holderNft, holderToken };
+}
+
 app.post("/c/:slug/mint", async (c) => {
   const t0 = Date.now();
   const col = colFor(c);
@@ -205,9 +358,16 @@ app.post("/c/:slug/mint", async (c) => {
 
   // Replay: already verified, re-issue with a fresh blockhash. No new verification.
   if (r.state === "awaiting_submit") {
-    const co = await coSignRegisterItem(col, item, r, r.inscription_sig!, r.meta_sig!, r.asset!);
-    console.log(`${tag} path=replay ${Date.now() - t0}ms`);
-    return c.json({ ...co, index: r.item_index, replay: true });
+    try {
+      const gate = await resolveGateForMint(col, r);
+      const co = await coSignRegisterItem(col, item, r, r.inscription_sig!, r.meta_sig!, r.asset!, gate);
+      console.log(`${tag} path=replay ${Date.now() - t0}ms`);
+      return c.json({ ...co, index: r.item_index, replay: true });
+    } catch (e) {
+      if (e instanceof ReserveError) return c.json({ error: e.message }, e.status as any);
+      console.error(`${tag} replay gate error`, e);
+      return c.json({ error: "phase gate check failed" }, 503);
+    }
   }
 
   if (!isSig(inscriptionSig) || !isSig(metaSig)) return c.json({ error: "inscriptionSig and metaSig (base58) required" }, 400);
@@ -226,8 +386,16 @@ app.post("/c/:slug/mint", async (c) => {
     markRejected(r);
     return c.json({ error: "verification failed", reason: result.reason }, 400);
   }
+  let gate: { pass: PublicKey | null; holderNft: PublicKey | null; holderToken: PublicKey | null };
+  try {
+    gate = await resolveGateForMint(col, r);
+  } catch (e) {
+    if (e instanceof ReserveError) return c.json({ error: e.message }, e.status as any);
+    console.error(`${tag} gate check error`, e);
+    return c.json({ error: "phase gate check failed" }, 503);
+  }
   markAwaitingSubmit(r.id, inscriptionSig, metaSig, asset);
-  const co = await coSignRegisterItem(col, item, r, inscriptionSig, metaSig, asset);
+  const co = await coSignRegisterItem(col, item, r, inscriptionSig, metaSig, asset, gate);
   console.log(`${tag} path=first verify=${Date.now() - tv}ms total=${Date.now() - t0}ms`);
   return c.json({ ...co, index: r.item_index });
 });
@@ -474,6 +642,104 @@ app.post("/creator/finalize", async (c) => {
   } catch (e) {
     console.error("[creator/finalize]", e);
     return c.json({ error: "finalize failed: " + (e instanceof Error ? e.message : String(e)) }, 500);
+  }
+});
+
+// Build an unsigned admin-signed transaction to configure mint phases on chain.
+// Used both right after wizard deploy (replaceDefault + phases[]) and from the
+// collection page's Manage Phases modal (ops: add / update / remove).
+app.post("/creator/phases-tx", async (c) => {
+  const b = await c.req.json().catch(() => ({} as any));
+  if (!isPubkey(b.collection) || !isPubkey(b.admin)) {
+    return c.json({ error: "collection and admin must be base58 pubkeys" }, 400);
+  }
+  const payer = isPubkey(b.payer) ? b.payer : b.admin;
+  try {
+    const collectionPk = new PublicKey(b.collection);
+    const adminPk = new PublicKey(b.admin);
+    const registry = registryOf(collectionPk);
+    const reg = await fetchRegistry(registry);
+    if (reg.admin !== adminPk.toBase58()) {
+      return c.json({ error: "signer is not the on-chain admin for this collection" }, 403);
+    }
+    const existing = await fetchPhases(registry);
+    const ixs = [];
+
+    if (Array.isArray(b.phases) && b.phases.length > 0) {
+      if (b.phases.length > 8) return c.json({ error: "at most 8 phases are supported on chain" }, 400);
+      const replaceDefault = !!b.replaceDefault;
+      // If replacing Phase 0, add all custom phases first (unless total would
+      // momentarily exceed 8, in which case update Phase 0 in place if open or
+      // remove after the first add so the phase list is never empty).
+      let removedDefault = false;
+      const hasDefault = replaceDefault && existing.some((p) => p.id === 0);
+      if (hasDefault && existing.length + b.phases.length > 8) {
+        // Add first phase, then remove 0, then add remaining so count stays 1..8.
+        ixs.push(await buildAddPhaseIx(registry, adminPk, b.phases[0] as PhaseConfigInput));
+        ixs.push(await buildRemovePhaseIx(registry, adminPk, 0));
+        removedDefault = true;
+        for (const p of b.phases.slice(1)) {
+          ixs.push(await buildAddPhaseIx(registry, adminPk, p as PhaseConfigInput));
+        }
+      } else {
+        for (const p of b.phases) {
+          ixs.push(await buildAddPhaseIx(registry, adminPk, p as PhaseConfigInput));
+        }
+        if (hasDefault && !removedDefault) {
+          ixs.push(await buildRemovePhaseIx(registry, adminPk, 0));
+        }
+      }
+    } else if (Array.isArray(b.ops) && b.ops.length > 0) {
+      for (const op of b.ops) {
+        if (op.op === "add") {
+          ixs.push(await buildAddPhaseIx(registry, adminPk, op.config as PhaseConfigInput));
+        } else if (op.op === "update") {
+          if (!Number.isInteger(op.id) || op.id < 0 || op.id > 255) return c.json({ error: "invalid phase id" }, 400);
+          ixs.push(await buildUpdatePhaseIx(registry, adminPk, op.id, op.config as PhaseConfigInput));
+        } else if (op.op === "remove") {
+          if (!Number.isInteger(op.id) || op.id < 0 || op.id > 255) return c.json({ error: "invalid phase id" }, 400);
+          ixs.push(await buildRemovePhaseIx(registry, adminPk, op.id));
+        } else {
+          return c.json({ error: `unknown phase op ${String(op.op)}` }, 400);
+        }
+      }
+    } else {
+      return c.json({ error: "phases[] or ops[] required" }, 400);
+    }
+
+    const conn = nftConn();
+    const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
+    const payerPk = new PublicKey(payer);
+    // Pack instructions into <= 1200 B legacy transactions (usually 1 tx; 6-8
+    // phases with Merkle list_sigs split cleanly into 2 txs).
+    const txs: string[] = [];
+    let batch: typeof ixs = [];
+    const flushBatch = () => {
+      if (!batch.length) return;
+      const tx = new Transaction().add(...batch);
+      tx.feePayer = payerPk;
+      tx.recentBlockhash = blockhash;
+      txs.push(tx.serialize({ requireAllSignatures: false, verifySignatures: false }).toString("base64"));
+      batch = [];
+    };
+    for (const ix of ixs) {
+      const trial = new Transaction().add(...batch, ix);
+      trial.feePayer = payerPk;
+      trial.recentBlockhash = blockhash;
+      const size = trial.serialize({ requireAllSignatures: false, verifySignatures: false }).length;
+      if (batch.length && size > 1200) flushBatch();
+      batch.push(ix);
+    }
+    flushBatch();
+    return c.json({
+      transaction: txs[0],
+      transactions: txs,
+      lastValidBlockHeight,
+      registry: registry.toBase58(),
+    });
+  } catch (e) {
+    console.error("[creator/phases-tx]", e);
+    return c.json({ error: e instanceof Error ? e.message : "phases-tx build failed" }, 400);
   }
 });
 

@@ -6,7 +6,7 @@
 import { AddressLookupTableAccount, PublicKey, Transaction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { config } from "./config.ts";
 import { withConnection } from "./rpcpool.ts";
-import { buildRegisterItemIx, buildRegisterSingleIx, sigBytes } from "./program.ts";
+import { buildClaimPassIx, buildRegisterItemIx, buildRegisterSingleIx, passOf, sigBytes } from "./program.ts";
 import { assetUri } from "./metadata.ts";
 import type { CollectionRow, ItemRow, ReservationRow } from "./db.ts";
 
@@ -42,7 +42,15 @@ async function finish(ix: Awaited<ReturnType<typeof buildRegisterItemIx>>, feePa
   };
 }
 
-export async function coSignRegisterItem(c: CollectionRow, item: ItemRow, r: ReservationRow, inscriptionSig: string, metaSig: string, asset: string): Promise<CoSigned> {
+export async function coSignRegisterItem(
+  c: CollectionRow,
+  item: ItemRow,
+  r: ReservationRow,
+  inscriptionSig: string,
+  metaSig: string,
+  asset: string,
+  gate?: { pass?: PublicKey | null; holderNft?: PublicKey | null; holderToken?: PublicKey | null }
+): Promise<CoSigned> {
   const ix = await buildRegisterItemIx(
     { collection: new PublicKey(c.core_collection), treasury: new PublicKey(c.treasury), currencyMint: c.currency_mint },
     {
@@ -57,9 +65,31 @@ export async function coSignRegisterItem(c: CollectionRow, item: ItemRow, r: Res
       minter: new PublicKey(r.burner),
       owner: new PublicKey(r.wallet),
       asset: new PublicKey(asset),
+      pass: gate?.pass ?? null,
+      holderNft: gate?.holderNft ?? null,
+      holderToken: gate?.holderToken ?? null,
     }
   );
   return finish(ix, new PublicKey(r.burner));
+}
+
+export async function buildClaimPassTx(a: {
+  registry: PublicKey;
+  phaseId: number;
+  wallet: PublicKey;
+  payer: PublicKey;
+  proof: number[][];
+}): Promise<CoSigned & { pass: string }> {
+  const ix = await buildClaimPassIx(a);
+  const { blockhash, lastValidBlockHeight } = await withConnection((c) => c.getLatestBlockhash("confirmed"));
+  const tx = new Transaction().add(ix);
+  tx.feePayer = a.payer;
+  tx.recentBlockhash = blockhash;
+  return {
+    transaction: tx.serialize({ requireAllSignatures: false, verifySignatures: false }).toString("base64"),
+    lastValidBlockHeight,
+    pass: passOf(a.registry, a.phaseId, a.wallet).toBase58(),
+  };
 }
 
 export async function coSignRegisterSingle(c: CollectionRow, a: { wallet: string; burner: string; inscriptionSig: string; metaSig: string; name: string; asset: string }): Promise<CoSigned> {
