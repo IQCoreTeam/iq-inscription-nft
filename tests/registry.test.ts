@@ -499,6 +499,53 @@ async function main() {
     await expectFail(program.methods.removePhase(0).accountsStrict(editAcc(attackerKp.publicKey)).signers([attackerKp]).rpc(), "UnauthorizedAdmin", "attacker remove_phase");
   });
 
+  await test("transfer_admin requires both signatures and rotates only the selected registry", async () => {
+    const oldAdmin = Keypair.generate();
+    const newAdmin = Keypair.generate();
+    const collection = await newCollection("Admin Rotation");
+    const registry = registryOf(collection);
+    await initIx({ collection, maxSupply: MAX_SUPPLY, admin: oldAdmin.publicKey }).rpc();
+
+    const registryAccount = (program.account as any).registry;
+    const before = await registryAccount.fetch(registry);
+    const otherBefore = await registryAccount.fetch(registryPda);
+    const transfer = (admin: PublicKey) => program.methods.transferAdmin().accountsStrict({
+      current: { admin, registry },
+      newAdmin: newAdmin.publicKey,
+    });
+
+    // The provider is a separate fee payer so it cannot supply either signature.
+    for (const [missing, signer] of [[oldAdmin, newAdmin], [newAdmin, oldAdmin]]) {
+      const ix = await transfer(oldAdmin.publicKey).instruction();
+      const account = ix.keys.find((key) => key.pubkey.equals(missing.publicKey));
+      assert.ok(account?.isSigner);
+      account.isSigner = false;
+      await expectFail(
+        provider.sendAndConfirm(new Transaction().add(ix), [signer]),
+        "AccountNotSigner",
+        `missing ${missing === oldAdmin ? "current" : "incoming"} admin signature`
+      );
+    }
+    await expectFail(
+      transfer(attackerKp.publicKey).signers([attackerKp, newAdmin]).rpc(),
+      "UnauthorizedAdmin",
+      "wrong admin with both signatures"
+    );
+    assert.deepEqual(await registryAccount.fetch(registry), before);
+
+    await transfer(oldAdmin.publicKey).signers([oldAdmin, newAdmin]).rpc();
+    assert.deepEqual(await registryAccount.fetch(registry), { ...before, admin: newAdmin.publicKey });
+    assert.deepEqual(await registryAccount.fetch(registryPda), otherBefore);
+
+    await expectFail(
+      program.methods.setFrozen(true).accountsStrict({ admin: oldAdmin.publicKey, registry }).signers([oldAdmin]).rpc(),
+      "UnauthorizedAdmin",
+      "previous admin after transfer"
+    );
+    await program.methods.setFrozen(true).accountsStrict({ admin: newAdmin.publicKey, registry }).signers([newAdmin]).rpc();
+    assert.equal((await registryAccount.fetch(registry)).frozen, true);
+  });
+
   await test("no external key can create an asset into the collection", async () => {
     const umiAttacker = createUmi(connection.rpcEndpoint, { commitment: "confirmed" }).use(keypairIdentity(fromWeb3JsKeypair(attackerKp)));
     await expectFail(

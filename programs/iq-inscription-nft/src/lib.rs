@@ -333,6 +333,11 @@ pub mod iq_inscription_nft {
         Ok(())
     }
 
+    pub fn transfer_admin(ctx: Context<TransferAdmin>) -> Result<()> {
+        ctx.accounts.current.registry.admin = ctx.accounts.new_admin.key();
+        Ok(())
+    }
+
     pub fn set_frozen(ctx: Context<AdminOnly>, frozen: bool) -> Result<()> {
         ctx.accounts.registry.frozen = frozen;
         Ok(())
@@ -1234,6 +1239,12 @@ pub struct ClaimPass<'info> {
     pub pass: Account<'info, Pass>,
 
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct TransferAdmin<'info> {
+    pub current: AdminOnly<'info>,
+    pub new_admin: Signer<'info>,
 }
 
 #[derive(Accounts)]
