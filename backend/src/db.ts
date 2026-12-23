@@ -83,6 +83,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS res_deposit_idx ON reservation(deposit_sig) WH
 CREATE INDEX IF NOT EXISTS res_wallet_idx ON reservation(slug, wallet);
 CREATE INDEX IF NOT EXISTS res_state_idx ON reservation(state);
 
+-- What the creator called each phase. The program keeps no name, so it rides in
+-- a memo of the admin-signed phase transaction (phases.ts recordPhaseNames) and
+-- is mirrored here; the chain can rebuild this table.
+CREATE TABLE IF NOT EXISTS phase_name (
+  slug      TEXT NOT NULL,
+  phase_id  INTEGER NOT NULL,
+  name      TEXT NOT NULL,
+  PRIMARY KEY (slug, phase_id)
+);
+CREATE TABLE IF NOT EXISTS phase_name_tx (signature TEXT PRIMARY KEY);
+
 CREATE TABLE IF NOT EXISTS returned (
   slug        TEXT NOT NULL,
   item_index  INTEGER NOT NULL,

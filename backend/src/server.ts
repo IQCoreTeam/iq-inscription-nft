@@ -5,7 +5,7 @@
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { createHash, randomBytes } from "node:crypto";
-import { PublicKey, Connection, Transaction } from "@solana/web3.js";
+import { PublicKey, Connection, Transaction, TransactionInstruction } from "@solana/web3.js";
 import { config } from "./config.ts";
 import { rarityOf } from "./rarity.ts";
 import { db, nowSec, type CollectionRow, type ReservationRow } from "./db.ts";
@@ -31,6 +31,10 @@ import {
   findHolderNftAccounts,
   findHolderTokenAccount,
   pickActivePhase,
+  MEMO_PROGRAM,
+  phaseNamesMemo,
+  recordPhaseNames,
+  type PhaseNames,
 } from "./phases.ts";
 import { verifyItem, verifySingle } from "./verifier.ts";
 import { buildClaimPassTx, coSignRegisterItem, coSignRegisterSingle } from "./cosigner.ts";
@@ -645,6 +649,24 @@ app.post("/creator/finalize", async (c) => {
   }
 });
 
+// The page reports the phase transaction that carried the names memo. Nothing
+// here is trusted from the request: the names are read from the landed
+// transaction itself, which the registry admin signed.
+app.post("/c/:slug/phases-landed", async (c) => {
+  const col = colFor(c);
+  if (!col) return c.json({ error: "not found" }, 404);
+  const body = await c.req.json().catch(() => ({}));
+  if (!isSig(body.signature)) return c.json({ error: "signature (base58) required" }, 400);
+  try {
+    const registry = new PublicKey(col.registry);
+    const [reg, phases] = await Promise.all([fetchRegistry(registry), fetchPhases(registry)]);
+    return c.json({ named: await recordPhaseNames(col, body.signature, reg.admin, phases) });
+  } catch (e) {
+    console.error("[phases-landed]", e);
+    return c.json({ error: e instanceof Error ? e.message : "could not read the phase transaction" }, 400);
+  }
+});
+
 // Build an unsigned admin-signed transaction to configure mint phases on chain.
 // Used both right after wizard deploy (replaceDefault + phases[]) and from the
 // collection page's Manage Phases modal (ops: add / update / remove).
@@ -705,6 +727,19 @@ app.post("/creator/phases-tx", async (c) => {
       }
     } else {
       return c.json({ error: "phases[] or ops[] required" }, 400);
+    }
+
+    // The names the creator gave, in a memo behind the phase instructions (the
+    // program stores none). It ends up in the last transaction, whose signature
+    // the page reports to /phases-landed.
+    const names: PhaseNames = { added: [], renamed: {} };
+    for (const p of Array.isArray(b.phases) ? b.phases : []) names.added.push(typeof p.name === "string" ? p.name : "");
+    for (const op of Array.isArray(b.ops) ? b.ops : []) {
+      if (op.op === "add") names.added.push(typeof op.config?.name === "string" ? op.config.name : "");
+      else if (op.op === "update" && typeof op.config?.name === "string") names.renamed[op.id] = op.config.name;
+    }
+    if (names.added.some(Boolean) || Object.keys(names.renamed).length) {
+      ixs.push(new TransactionInstruction({ programId: MEMO_PROGRAM, keys: [], data: Buffer.from(phaseNamesMemo(names)) }));
     }
 
     const conn = nftConn();

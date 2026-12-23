@@ -349,6 +349,7 @@ export type PhaseStatus = "live" | "upcoming" | "ended" | "sold_out";
 
 export type PhaseEvaluation = {
   id: number;
+  name: string;
   minted: number;
   maxMints: number;
   reserved: number;
@@ -407,6 +408,7 @@ export async function evaluatePhase(
 
   const base: PhaseEvaluation = {
     id: phase.id,
+    name: phaseName(col.slug, phase),
     minted: phase.minted,
     maxMints: phase.maxMints,
     reserved,
@@ -507,4 +509,66 @@ export function pickActivePhase(evals: PhaseEvaluation[], requestedPhaseId?: num
   const liveOpen = evals.find((p) => p.status === "live" && p.gate === "open");
   if (liveOpen) return liveOpen;
   return evals.find((p) => p.status === "live") ?? evals.find((p) => p.status === "upcoming") ?? evals[0];
+}
+
+// ---- phase names ----
+// The program stores no name for a phase. The creator's page puts the names in
+// a memo instruction of the same admin-signed transaction that adds or updates
+// the phases, so a name is exactly as authentic as the phase change it rides
+// with, and this table is only a mirror of it.
+export const MEMO_PROGRAM = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+const MEMO_TAG = "iq-phases:";
+const NAME_MAX = 24;
+export type PhaseNames = { added: string[]; renamed: Record<string, string> };
+
+export const phaseNamesMemo = (names: PhaseNames): string => MEMO_TAG + JSON.stringify(names);
+
+const GATE_NAME: Record<OnChainPhase["gate"], string> = { open: "Public", merkle: "Wallet list", token: "Token holders", nft: "NFT holders" };
+const nameOf = db.query<{ name: string }, [string, number]>("SELECT name FROM phase_name WHERE slug = ? AND phase_id = ?");
+const setName = db.query("INSERT INTO phase_name (slug, phase_id, name) VALUES (?1, ?2, ?3) ON CONFLICT(slug, phase_id) DO UPDATE SET name = ?3");
+const seenNameTx = db.query<{ one: number }, [string]>("SELECT 1 AS one FROM phase_name_tx WHERE signature = ?");
+const markNameTx = db.query("INSERT OR IGNORE INTO phase_name_tx (signature) VALUES (?)");
+
+export function phaseName(slug: string, phase: Pick<OnChainPhase, "id" | "gate">): string {
+  return nameOf.get(slug, phase.id)?.name ?? GATE_NAME[phase.gate];
+}
+
+const cleanName = (s: unknown): string | null => {
+  const t = typeof s === "string" ? s.replace(/\s+/g, " ").trim().slice(0, NAME_MAX) : "";
+  return t || null;
+};
+
+// Read the names out of a landed phase transaction. Accepted only when the
+// transaction succeeded, was signed by the registry admin and touched this
+// registry's phases account, so nobody else can name a creator's phases.
+export async function recordPhaseNames(col: CollectionRow, signature: string, admin: string, phases: OnChainPhase[]): Promise<number> {
+  if (seenNameTx.get(signature)) return 0;
+  const tx: any = await withConnection(
+    (cn) => cn.getParsedTransaction(signature, { maxSupportedTransactionVersion: 1, commitment: "confirmed" }),
+    { retableOnNull: true }
+  );
+  if (!tx || tx.meta?.err) throw new Error("phase transaction not found or failed");
+  const keys: { pubkey: PublicKey; signer: boolean }[] = tx.transaction.message.accountKeys;
+  if (!keys.some((k) => k.signer && k.pubkey.toBase58() === admin)) throw new Error("transaction was not signed by the collection admin");
+  const phasesAccount = PublicKey.findProgramAddressSync([Buffer.from("phases"), new PublicKey(col.registry).toBuffer()], config.programId)[0].toBase58();
+  if (!keys.some((k) => k.pubkey.toBase58() === phasesAccount)) throw new Error("transaction does not touch this collection's phases");
+  const memo = tx.transaction.message.instructions
+    .map((ix: any) => (ix.programId?.toBase58?.() === MEMO_PROGRAM.toBase58() && typeof ix.parsed === "string" ? ix.parsed : null))
+    .find((m: string | null) => m?.startsWith(MEMO_TAG));
+  markNameTx.run(signature);
+  if (!memo) return 0;
+  const names = JSON.parse(memo.slice(MEMO_TAG.length)) as PhaseNames;
+  let written = 0;
+  for (const [id, raw] of Object.entries(names.renamed ?? {})) {
+    const name = cleanName(raw);
+    if (name && phases.some((p) => p.id === Number(id))) { setName.run(col.slug, Number(id), name); written++; }
+  }
+  // Phase ids only ever grow, so the phases this transaction added are the
+  // highest ids, in the order they were added.
+  const added = (names.added ?? []).map(cleanName);
+  const newest = [...phases].sort((a, b) => a.id - b.id).slice(-added.length);
+  if (added.length && newest.length === added.length) {
+    newest.forEach((p, i) => { if (added[i]) { setName.run(col.slug, p.id, added[i]!); written++; } });
+  }
+  return written;
 }
