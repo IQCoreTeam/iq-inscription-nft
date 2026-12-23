@@ -2,7 +2,10 @@
 // with real chain writes: the creator inscribes a wallet list and adds a list
 // phase and a token phase with names; a listed wallet claims its pass and
 // mints; an unlisted wallet is refused; a token holder mints in the token
-// phase and is refused once the tokens are gone.
+// phase and is refused once the tokens are gone; a Core NFT holder mints in an
+// NFT phase and is refused once the NFT moved; with --tm-collection and
+// --tm-holder (a wallet holding a verified Token Metadata NFT of that
+// collection) the same phase kind is run for Token Metadata.
 //
 //   bun --env-file=backend/.env.devnet backend/scripts/whitelist-e2e.ts --slug <slug> --admin ~/Desktop/deploy/deploy.json
 
@@ -14,17 +17,22 @@ import nacl from "tweetnacl";
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction, VersionedTransaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { burn, createMint, getOrCreateAssociatedTokenAccount, mintTo } from "@solana/spl-token";
 import { writer } from "@iqlabs-official/solana-sdk";
+import { createUmi } from "@metaplex-foundation/umi-bundle-defaults";
+import { keypairIdentity, publicKey as umiPk, generateSigner } from "@metaplex-foundation/umi";
+import { fromWeb3JsKeypair } from "@metaplex-foundation/umi-web3js-adapters";
+import { createCollectionV2, createV2, transferV1 } from "@metaplex-foundation/mpl-core";
 import { config } from "../src/config.ts";
 import { dbRootSeed, feedSeed, userInventoryPda } from "../src/feed.ts";
 import { getCollection } from "../src/collections.ts";
 import { buildMerkleTree } from "../src/phases.ts";
 
-const { values: a } = parseArgs({ options: { slug: { type: "string" }, admin: { type: "string" } } });
+const { values: a } = parseArgs({ options: { slug: { type: "string" }, admin: { type: "string" }, "tm-collection": { type: "string" }, "tm-holder": { type: "string" } } });
 if (!a.slug || !a.admin) throw new Error("--slug and --admin required");
 const col = getCollection(a.slug)!;
 assert.ok(col, `collection ${a.slug} not in the backend DB`);
 const connection = new Connection(config.rpcUrls[0], "confirmed");
-const admin = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(a.admin.replace(/^~/, process.env.HOME!), "utf8"))));
+const keypairAt = (path: string) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path.replace(/^~/, process.env.HOME!), "utf8"))));
+const admin = keypairAt(a.admin);
 const CONF = { commitment: "confirmed", preflightCommitment: "confirmed" } as const;
 
 const DERIVE_MESSAGE =
@@ -145,6 +153,52 @@ async function main() {
   const t2 = await mint(holder, whales.id);
   assert.notEqual(t2.status, 200, "under the minimum after selling");
   ok(`after dropping under the minimum: ${t2.error}`);
+
+  // 6. NFT phases. Holding is checked when minting; the NFT is not spent.
+  const umiFor = (kp: Keypair) => createUmi(config.rpcUrls[0], { commitment: "confirmed" }).use(keypairIdentity(fromWeb3JsKeypair(kp)));
+  const umi = umiFor(admin);
+  const coreHolder = Keypair.generate(), gateCol = generateSigner(umi), gateAsset = generateSigner(umi);
+  await transfer(admin, burnerOf(coreHolder).publicKey, 0.12 * 1e9);
+  await transfer(admin, coreHolder.publicKey, 0.01 * 1e9);
+  await createCollectionV2(umi, { collection: gateCol, name: "Gate", uri: "https://example.com/gate.json" }).sendAndConfirm(umi);
+  await createV2(umi, { asset: gateAsset, collection: gateCol.publicKey, owner: umiPk(coreHolder.publicKey.toBase58()), name: "Gate #1", uri: "https://example.com/1.json" }).sendAndConfirm(umi);
+  const tmHolder = a["tm-holder"] ? keypairAt(a["tm-holder"]) : null;
+  if (tmHolder) await transfer(admin, burnerOf(tmHolder).publicKey, 0.12 * 1e9);
+
+  const nftBuilt = await req("/creator/phases-tx", "POST", {
+    collection: col.core_collection, admin: admin.publicKey.toBase58(),
+    ops: [
+      { op: "add", config: { name: "Core holders", price: 4_000_000, gate: "nft", collection: gateCol.publicKey } },
+      ...(tmHolder ? [{ op: "add", config: { name: "TM holders", price: 4_000_000, gate: "nft", collection: a["tm-collection"] } }] : []),
+    ],
+  });
+  assert.equal(nftBuilt.status, 200, nftBuilt.text);
+  for (const t of nftBuilt.json.transactions) last = await sendLegacy(t, [admin]);
+  assert.equal((await req(`/c/${col.slug}/phases-landed`, "POST", { signature: last })).status, 200);
+  const nftView = (await req(`/c/${col.slug}/phase?wallet=${coreHolder.publicKey.toBase58()}`)).json.phases;
+  const corePhase = nftView.find((p: any) => p.name === "Core holders"), tmPhase = nftView.find((p: any) => p.name === "TM holders");
+  assert.equal(corePhase.eligible, true, "Core holder is eligible");
+  if (tmPhase) assert.equal(tmPhase.eligible, false, "a Core NFT of another collection does not open the Token Metadata phase");
+  ok("NFT phases added");
+
+  for (const p of [corePhase, tmPhase].filter(Boolean)) {
+    const no = await req(`/c/${col.slug}/reserve`, "POST", { wallet: outsider.publicKey.toBase58(), burner: outsider.publicKey.toBase58(), phaseId: p.id });
+    assert.equal(no.status, 403, `${p.name}: a wallet without the NFT is refused (${no.text})`);
+  }
+  ok("wallets without the NFT are refused");
+
+  const c1 = await mint(coreHolder, corePhase.id);
+  assert.equal(c1.status, 200, `core nft mint: ${c1.error}`);
+  ok(`Core NFT holder minted #${c1.index}`);
+  if (tmHolder) {
+    const m1 = await mint(tmHolder, tmPhase.id);
+    assert.equal(m1.status, 200, `token metadata nft mint: ${m1.error}`);
+    ok(`Token Metadata NFT holder minted #${m1.index}`);
+  }
+  await transferV1(umiFor(coreHolder), { asset: gateAsset.publicKey, collection: gateCol.publicKey, newOwner: umiPk(outsider.publicKey.toBase58()) }).sendAndConfirm(umiFor(coreHolder));
+  const gone = await req(`/c/${col.slug}/reserve`, "POST", { wallet: coreHolder.publicKey.toBase58(), burner: burnerOf(coreHolder).publicKey.toBase58(), phaseId: corePhase.id });
+  assert.equal(gone.status, 403, `after the NFT moved away: ${gone.text}`);
+  ok(`after the NFT moved away: ${gone.json.error}`);
 
   console.log(`\n${passed} whitelist e2e checks passed`);
   process.exit(0);
