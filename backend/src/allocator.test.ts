@@ -9,6 +9,7 @@ const dir = mkdtempSync(join(tmpdir(), "nft-allocator-test-"));
 process.env.DB_PATH = join(dir, "test.sqlite");
 process.env.REGISTRAR_KEYPAIR = join(dir, "registrar.json");
 writeFileSync(process.env.REGISTRAR_KEYPAIR, JSON.stringify(Array.from(Keypair.generate().secretKey)));
+const { config, idl } = await import("./config.ts");
 const { db, nowSec } = await import("./db.ts");
 const { recordCollection } = await import("./creator.ts");
 const { reserve } = await import("./allocator.ts");
@@ -24,6 +25,7 @@ async function openPhaseData(registry: Keypair["publicKey"], price: number): Pro
 function emptyRegistryData(maxSupply: number): Buffer {
   const bitmapLen = Math.ceil(maxSupply / 8);
   const buf = Buffer.alloc(291 + 4 + bitmapLen);
+  Buffer.from(idl.accounts.find((a: { name: string }) => a.name === "Registry").discriminator).copy(buf);
   buf.writeUInt32LE(maxSupply, 138);
   buf.writeUInt32LE(bitmapLen, 291);
   return buf;
@@ -79,6 +81,7 @@ test("checkDeposit requests maxSupportedTransactionVersion 1 for v1 deposit tran
   const phasesData = await openPhaseData(registry, 100);
   const getAccountInfoSpy = spyOn(Connection.prototype, "getAccountInfo").mockImplementation(async (address: any) => ({
     data: address.equals(phasesOf(registry)) ? phasesData : emptyRegistryData(1),
+    owner: config.programId,
   }) as any);
 
   try {
