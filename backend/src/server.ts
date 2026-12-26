@@ -9,7 +9,7 @@ import { cors } from "hono/cors";
 import { bodyLimit } from "hono/body-limit";
 import { createHash, randomBytes } from "node:crypto";
 import { PublicKey, Connection, Transaction, TransactionInstruction } from "@solana/web3.js";
-import { config } from "./config.ts";
+import { BANNED_MESSAGE, config } from "./config.ts";
 import { rarityOf } from "./rarity.ts";
 import { db, nowSec, type CollectionRow, type ReservationRow } from "./db.ts";
 import { getCollection, getItem, heldBy, listCollections, mintedIndices, mirrorPhasePrice, publicView } from "./collections.ts";
@@ -33,7 +33,6 @@ import {
   fetchVerifiedMerkleTree,
   findHolderNftAccounts,
   findHolderTokenAccount,
-  NOT_ELIGIBLE,
   pickActivePhase,
   MEMO_PROGRAM,
   phaseNamesMemo,
@@ -182,6 +181,7 @@ app.post("/c/:slug/claim-pass", async (c) => {
   if (col.max_supply === 0) return c.json({ error: "single collections have no phases" }, 400);
   const body = await c.req.json().catch(() => ({}));
   if (!isPubkey(body.wallet)) return c.json({ error: "wallet must be a base58 pubkey" }, 400);
+  if (config.bannedWallets.has(body.wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
   const payer = body.payer ? body.payer : body.wallet;
   if (!isPubkey(payer)) return c.json({ error: "payer must be a base58 pubkey" }, 400);
   const phaseId = Number(body.phaseId);
@@ -208,7 +208,7 @@ app.post("/c/:slug/claim-pass", async (c) => {
     if (phase.gate === "merkle" && phase.merkle) {
       const tree = await fetchVerifiedMerkleTree(phase.merkle.listSig, phase.merkle.root);
       const found = tree.proof(body.wallet);
-      if (!found) return c.json({ error: NOT_ELIGIBLE }, 403);
+      if (!found) return c.json({ error: "wallet is not on the allowlist for this phase" }, 403);
       proof = found;
     }
 
@@ -303,6 +303,7 @@ app.post("/c/:slug/reserve", async (c) => {
   if (!col) return c.json({ error: "not found" }, 404);
   const body = await c.req.json().catch(() => ({}));
   if (!isPubkey(body.wallet) || !isPubkey(body.burner)) return c.json({ error: "wallet and burner must be base58 pubkeys" }, 400);
+  if (config.bannedWallets.has(body.wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
   const phaseId = body.phaseId !== undefined && body.phaseId !== null ? Number(body.phaseId) : null;
   if (phaseId !== null && (!Number.isInteger(phaseId) || phaseId < 0 || phaseId > 255)) {
     return c.json({ error: "phaseId must be an integer 0..255" }, 400);
@@ -480,6 +481,7 @@ app.post("/single/mint", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const { wallet, burner, inscriptionSig, metaSig, asset, name } = body ?? {};
   if (!isPubkey(wallet) || !isPubkey(burner) || !isPubkey(asset)) return c.json({ error: "wallet, burner, asset must be base58 pubkeys" }, 400);
+  if (config.bannedWallets.has(wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
   if (!isSig(inscriptionSig) || !isSig(metaSig)) return c.json({ error: "inscriptionSig and metaSig (base58) required" }, 400);
   if (typeof name !== "string" || name.length === 0 || Buffer.byteLength(name) > 80) return c.json({ error: "name must be 1..80 bytes" }, 400);
   const result = await verifySingle(wallet, burner, inscriptionSig, metaSig);

@@ -155,3 +155,24 @@ test("a collection priced in a currency that is no longer offered is hidden from
   expect((await get("/creator/currencies", "KR")).body.currencies.map((x: any) => x.symbol)).not.toContain("NVDAx");
   db.run("UPDATE collection SET currency_mint = ?1 WHERE slug = 'geo-stock'", [NVDA]);
 });
+
+test("a banned wallet gets only the generic message; others pass the ban gate", async () => {
+  const { BANNED_MESSAGE } = await import("./config.ts");
+  const banned = Keypair.generate().publicKey.toBase58();
+  const burner = Keypair.generate().publicKey.toBase58();
+  config.bannedWallets.add(banned);
+  try {
+    const post = (wallet: string) => app.request("/c/geo-sol/reserve", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ wallet, burner }),
+    });
+    const hit = await post(banned);
+    expect(hit.status).toBe(403);
+    expect(((await hit.json()) as any).error).toBe(BANNED_MESSAGE);
+    // An unbanned wallet gets past the ban gate to the normal reserve checks.
+    const miss = await post(owner);
+    expect(((await miss.json()) as any).error).not.toBe(BANNED_MESSAGE);
+  } finally {
+    config.bannedWallets.delete(banned);
+  }
+});

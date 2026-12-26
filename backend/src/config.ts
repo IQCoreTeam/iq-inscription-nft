@@ -54,6 +54,8 @@ function boundedInteger(name: string, fallback: number, minimum: number, maximum
   return value;
 }
 
+export const BANNED_MESSAGE = "something went wrong, please try again";
+
 export const config = {
   port: Number(env("PORT", "8787")),
   // Per-walk limits, not mutations of the SDK's process-global presets. The
@@ -115,6 +117,11 @@ export const config = {
 
   maxOpenReservationsPerWallet: Number(env("MAX_OPEN_RESERVATIONS_PER_WALLET", "10")),
   reservePerIpPerMinute: Number(env("RESERVE_PER_IP_PER_MINUTE", "10")),
+
+  // Wallets barred from minting, comma-separated. A banned wallet is told only
+  // BANNED_MESSAGE, never that it is on a list (an allowlist miss, by contrast,
+  // keeps its informative wording).
+  bannedWallets: new Set(env("BANNED_WALLETS", "").split(",").map((s) => s.trim()).filter(Boolean)),
 
   // Creator deploy fee, paid by the creator to the platform treasury inside the
   // deploy tx. Covers the Arweave upload the backend fronts (ops key) plus a
