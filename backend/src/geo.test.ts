@@ -12,7 +12,7 @@ writeFileSync(process.env.REGISTRAR_KEYPAIR, JSON.stringify(Array.from(Keypair.g
 const { db } = await import("./db.ts");
 // bun test runs every file in one process and shares one database handle: start
 // from empty tables, never close or delete it.
-for (const t of ["sale", "slot", "returned", "reservation", "allowlist", "item", "collection"]) db.run(`DELETE FROM ${t}`);
+for (const t of ["sale", "slot", "returned", "reservation", "allowlist", "banned", "item", "collection"]) db.run(`DELETE FROM ${t}`);
 const { config } = await import("./config.ts");
 const { recordCollection } = await import("./creator.ts");
 const { app } = await import("./server.ts");
@@ -154,6 +154,70 @@ test("a collection priced in a currency that is no longer offered is hidden from
   expect((await get("/market", "KR")).body.collections.map((r: any) => r.slug)).toEqual(["geo-sol"]);
   expect((await get("/creator/currencies", "KR")).body.currencies.map((x: any) => x.symbol)).not.toContain("NVDAx");
   db.run("UPDATE collection SET currency_mint = ?1 WHERE slug = 'geo-stock'", [NVDA]);
+});
+
+test("the creator's signed ban list is per collection and gates reserve and claim-pass", async () => {
+  const { spyOn } = await import("bun:test");
+  const { Connection } = await import("@solana/web3.js");
+  const nacl = (await import("tweetnacl")).default;
+  const { idl, BANNED_MESSAGE } = await import("./config.ts");
+  const { registryOf } = await import("./program.ts");
+  const { banListMessage } = await import("./server.ts");
+  const { bannedFrom } = await import("./collections.ts");
+  const { nowSec } = await import("./db.ts");
+
+  const slug = "ban-col", admin = Keypair.generate(), other = Keypair.generate();
+  const victim = Keypair.generate().publicKey.toBase58(), burner = Keypair.generate().publicKey.toBase58();
+  const collection = Keypair.generate().publicKey, registry = registryOf(collection);
+  recordCollection({
+    spec: { slug, name: slug, symbol: "BAN", description: "", price: 1000, royaltyBps: 0, sequential: true, currency: "SOL", banned: [victim] },
+    items: [{ index: 1, name: "ban 1", bytes: Buffer.alloc(0), mime: "image/png", template: {} }],
+    collectionPubkey: collection, registry, creatorPubkey: admin.publicKey, manifestSig: "manifest", metaSig: "metadata",
+    staged: { seed: Buffer.alloc(32), shuffleCommit: "commit", manifestHash: "hash", manifestJson: "", collectionJson: "", itemCount: 1,
+      manifestItems: [{ index: 1, name: "ban 1", image_sha256: "image", image_mime: "image/png", meta_sha256: "meta", arweave_id: "arweave" }] },
+  });
+  // A registry account whose admin field is `admin`, served for every read.
+  const data = Buffer.alloc(291 + 32 + 4 + 1);
+  Buffer.from(idl.accounts.find((a: { name: string }) => a.name === "Registry").discriminator).copy(data);
+  collection.toBuffer().copy(data, 10);
+  admin.publicKey.toBuffer().copy(data, 74);
+  data.writeUInt32LE(1, 138);
+  data.writeUInt32LE(1, 323);
+  const accounts = spyOn(Connection.prototype, "getAccountInfo").mockImplementation(
+    async () => ({ data, owner: config.programId, executable: false, lamports: 1, rentEpoch: 0 }) as any);
+
+  const sign = (key: Keypair, expires: number, wallets?: string[]) =>
+    Buffer.from(nacl.sign.detached(banListMessage(registry.toBase58(), expires, wallets), key.secretKey)).toString("base64");
+  const edit = (key: Keypair, wallets: string[], signed = wallets, expires = nowSec() + 120) =>
+    post("/c/" + slug + "/banlist", { admin: key.publicKey.toBase58(), expires, signature: sign(key, expires, signed), wallets });
+  const view = (key: Keypair, expires = nowSec() + 120) =>
+    post("/c/" + slug + "/banlist/view", { admin: key.publicKey.toBase58(), expires, signature: sign(key, expires) });
+  try {
+    // The list set at launch (DeploySpec.banned) is live immediately.
+    const launch = await post("/c/" + slug + "/reserve", { wallet: victim, burner });
+    expect([launch.status, ((await launch.json()) as any).error]).toEqual([403, BANNED_MESSAGE]);
+    // Only the on-chain registry admin writes, and the signature binds the exact list.
+    expect((await edit(other, [victim])).status).toBe(403);
+    expect((await edit(admin, [victim, owner], [victim])).status).toBe(403);
+    const saved = await edit(admin, [victim]);
+    expect([saved.status, ((await saved.json()) as any).wallets]).toEqual([200, [victim]]);
+    // The banned wallet is told only the generic message, on reserve and claim-pass alike.
+    for (const path of ["/reserve", "/claim-pass"]) {
+      const hit = await post("/c/" + slug + path, { wallet: victim, burner });
+      expect([path, hit.status, ((await hit.json()) as any).error]).toEqual([path, 403, BANNED_MESSAGE]);
+    }
+    // The ban is scoped to its collection, and the list is creator-only to read.
+    expect(((await (await post("/c/geo-sol/reserve", { wallet: victim, burner })).json()) as any).error).not.toBe(BANNED_MESSAGE);
+    expect((await view(other)).status).toBe(403);
+    const seen = await view(admin);
+    expect([seen.status, ((await seen.json()) as any).wallets]).toEqual([200, [victim]]);
+    // Replacing with an empty list unbans.
+    expect((await edit(admin, [])).status).toBe(200);
+    expect(bannedFrom(slug, victim)).toBe(false);
+  } finally {
+    accounts.mockRestore();
+    for (const t of ["banned", "item", "collection"]) db.run(`DELETE FROM ${t} WHERE slug = ?`, [slug]);
+  }
 });
 
 test("a banned wallet gets only the generic message; others pass the ban gate", async () => {

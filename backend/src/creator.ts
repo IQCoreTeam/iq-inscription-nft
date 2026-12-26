@@ -51,6 +51,9 @@ export type DeploySpec = {
   // The mint the price is paid in: "SOL" (native) or an SPL/Token-2022 mint
   // base58. Fixed at deploy; the price is then in that token's smallest unit.
   currency: string;
+  // Wallets barred from minting, set at launch; editable later with a signed
+  // admin message (the /c/:slug/banlist routes).
+  banned?: string[];
 };
 export type StageItem = { index: number; name: string; bytes: Buffer; mime: string; template: Record<string, unknown> };
 export type ManifestItem = { index: number; name: string; image_sha256: string; image_mime: string; meta_sha256: string; arweave_id: string };
@@ -254,6 +257,8 @@ export function recordCollection(args: {
       staged.seed.toString("hex"), staged.shuffleCommit, args.manifestSig, staged.manifestHash, args.metaSig,
       args.logoSig ?? null, args.bannerSig ?? null, nowSec(), isSol(spec.currency) ? null : spec.currency,
     );
+    const ban = db.query("INSERT OR IGNORE INTO banned (slug, wallet) VALUES (?1, ?2)");
+    for (const w of spec.banned ?? []) ban.run(spec.slug, w);
     const ins = db.query("INSERT INTO item (slug, item_index, name, image_sha256, image_mime, meta_sha256, arweave_id, template) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)");
     for (const it of args.items) {
       const m = staged.manifestItems.find((x) => x.index === it.index)!;

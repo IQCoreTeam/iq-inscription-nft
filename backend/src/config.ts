@@ -118,9 +118,10 @@ export const config = {
   maxOpenReservationsPerWallet: Number(env("MAX_OPEN_RESERVATIONS_PER_WALLET", "10")),
   reservePerIpPerMinute: Number(env("RESERVE_PER_IP_PER_MINUTE", "10")),
 
-  // Wallets barred from minting, comma-separated. A banned wallet is told only
-  // BANNED_MESSAGE, never that it is on a list (an allowlist miss, by contrast,
-  // keeps its informative wording).
+  // The operator's global ban list, comma-separated: wallets barred from every
+  // collection, on top of each creator's own per-collection list (the banned
+  // table). A banned wallet is told only BANNED_MESSAGE, never that it is on a
+  // list (an allowlist miss, by contrast, keeps its informative wording).
   bannedWallets: new Set(env("BANNED_WALLETS", "").split(",").map((s) => s.trim()).filter(Boolean)),
 
   // Creator deploy fee, paid by the creator to the platform treasury inside the

@@ -143,6 +143,15 @@ CREATE TABLE IF NOT EXISTS listing (
   PRIMARY KEY (slug, asset)
 );
 CREATE INDEX IF NOT EXISTS listing_slug_idx ON listing(slug, price ASC);
+
+-- Per-collection ban list, replaced wholesale by the collection creator with a
+-- signed admin message. A listed wallet is refused reserve and claim-pass with
+-- a deliberately generic error; the list itself is never shown to minters.
+CREATE TABLE IF NOT EXISTS banned (
+  slug   TEXT NOT NULL,
+  wallet TEXT NOT NULL,
+  PRIMARY KEY (slug, wallet)
+);
 `);
 
 // The live listing table predates listed_at.

@@ -36,6 +36,26 @@ export function mintedIndices(slug: string): number[] {
   return mintedOf.all(slug).map((r) => r.item_index);
 }
 
+const bannedHit = db.query<{ one: number }, [string, string]>("SELECT 1 AS one FROM banned WHERE slug = ? AND wallet = ?");
+const banListStmt = db.query<{ wallet: string }, [string]>("SELECT wallet FROM banned WHERE slug = ? ORDER BY wallet");
+
+// The creator's per-collection ban list plus the operator's global one. A hit
+// is reported to the minter only as BANNED_MESSAGE, never as a list.
+export function bannedFrom(slug: string, wallet: string): boolean {
+  return config.bannedWallets.has(wallet) || bannedHit.get(slug, wallet) !== null;
+}
+
+export function banListOf(slug: string): string[] {
+  return banListStmt.all(slug).map((r) => r.wallet);
+}
+
+export function replaceBanList(slug: string, wallets: string[]): void {
+  db.transaction(() => {
+    db.run("DELETE FROM banned WHERE slug = ?", [slug]);
+    for (const w of wallets) db.run("INSERT OR IGNORE INTO banned (slug, wallet) VALUES (?, ?)", [slug, w]);
+  }).immediate();
+}
+
 // registered_at = when this backend first saw the mint. The bitmap design keeps
 // no per-item time on chain, so "first seen" is the only honest timestamp: the
 // feed's WHEN column and the collection bump both come from it. A later upsert

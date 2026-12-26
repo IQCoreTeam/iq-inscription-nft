@@ -12,7 +12,7 @@ import { PublicKey, Connection, Transaction, TransactionInstruction } from "@sol
 import { BANNED_MESSAGE, config } from "./config.ts";
 import { rarityOf } from "./rarity.ts";
 import { db, nowSec, type CollectionRow, type ReservationRow } from "./db.ts";
-import { getCollection, getItem, heldBy, listCollections, mintedIndices, mirrorPhasePrice, publicView } from "./collections.ts";
+import { banListOf, bannedFrom, getCollection, getItem, heldBy, listCollections, mintedIndices, mirrorPhasePrice, publicView, replaceBanList } from "./collections.ts";
 import { reserve, ReserveError } from "./allocator.ts";
 import { getReservation, markAwaitingSubmit, markCancelled, markLanded, markRejected, touchReservation } from "./reservations.ts";
 import {
@@ -181,7 +181,7 @@ app.post("/c/:slug/claim-pass", async (c) => {
   if (col.max_supply === 0) return c.json({ error: "single collections have no phases" }, 400);
   const body = await c.req.json().catch(() => ({}));
   if (!isPubkey(body.wallet)) return c.json({ error: "wallet must be a base58 pubkey" }, 400);
-  if (config.bannedWallets.has(body.wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
+  if (bannedFrom(col.slug, body.wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
   const payer = body.payer ? body.payer : body.wallet;
   if (!isPubkey(payer)) return c.json({ error: "payer must be a base58 pubkey" }, 400);
   const phaseId = Number(body.phaseId);
@@ -264,27 +264,72 @@ app.get("/c/:slug/items", (c) => {
   });
 });
 
+// A creator action authorized by a signed message instead of a transaction:
+// structural checks, the signature over msg(expires), then the signer must be
+// the on-chain registry admin. Returns the registry state, or an error response.
+async function adminAuth(c: Context, col: CollectionRow, body: any, msg: (expires: number) => Uint8Array) {
+  const { admin, expires, signature } = body ?? {};
+  const now = nowSec();
+  if (!isPubkey(admin) || !Number.isSafeInteger(expires) || expires <= now || expires > now + 300 ||
+      typeof signature !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(signature)) {
+    return { error: c.json({ error: "expected an admin signature expiring within five minutes" }, 400) };
+  }
+  if (!nacl.sign.detached.verify(msg(expires), Buffer.from(signature, "base64"), new PublicKey(admin).toBytes())) {
+    return { error: c.json({ error: "invalid admin signature" }, 403) };
+  }
+  const registry = registryOf(new PublicKey(col.core_collection));
+  if (registry.toBase58() !== col.registry) return { error: c.json({ error: "registry mismatch" }, 409) };
+  const chain = await fetchRegistry(registry, "finalized");
+  if (chain.admin !== admin) return { error: c.json({ error: "registry admin signature required" }, 403) };
+  if (nowSec() >= expires) return { error: c.json({ error: "admin signature expired" }, 400) };
+  return { chain };
+}
+
+// Shared text with the wallet client (like shuffleMessage). The write message
+// binds the exact list through its hash, so a captured signature cannot install
+// a different list; the view message carries no list and cannot write.
+export function banListMessage(registry: string, expires: number, wallets?: string[]): Uint8Array {
+  return new TextEncoder().encode([
+    wallets ? "Inscribe NFT: replace the collection ban list" : "Inscribe NFT: view the collection ban list",
+    `Network: ${config.cluster}`, `Registry: ${registry}`,
+    ...(wallets ? [`Wallets (sha256): ${createHash("sha256").update(wallets.join("\n")).digest("hex")}`] : []),
+    `Expires (Unix seconds): ${expires}`,
+  ].join("\n"));
+}
+
+// Reading needs the same admin signature as writing: a banned wallet is only
+// ever told the generic BANNED_MESSAGE, so the list itself stays creator-only.
+app.post("/c/:slug/banlist/view", bodyLimit({ maxSize: 2048 }), async (c) => {
+  const col = colFor(c);
+  if (!col) return c.json({ error: "not found" }, 404);
+  const auth = await adminAuth(c, col, await c.req.json().catch(() => null), (expires) => banListMessage(col.registry, expires));
+  if ("error" in auth) return auth.error;
+  return c.json({ wallets: banListOf(col.slug) });
+});
+
+app.post("/c/:slug/banlist", bodyLimit({ maxSize: 1 << 20 }), async (c) => {
+  const col = colFor(c);
+  if (!col) return c.json({ error: "not found" }, 404);
+  const body = (await c.req.json().catch(() => null)) ?? {};
+  if (!Array.isArray(body.wallets) || body.wallets.length > 10000 || !body.wallets.every(isPubkey)) {
+    return c.json({ error: "wallets must be up to 10000 base58 pubkeys" }, 400);
+  }
+  const auth = await adminAuth(c, col, body, (expires) => banListMessage(col.registry, expires, body.wallets));
+  if ("error" in auth) return auth.error;
+  replaceBanList(col.slug, [...new Set(body.wallets as string[])]);
+  return c.json({ wallets: banListOf(col.slug) });
+});
+
 // One-way, idempotent transition. Replaying an authorized message must never
 // rewind a shuffle that has already started.
 app.post("/c/:slug/shuffle", bodyLimit({ maxSize: 2048 }), async (c) => {
   const col = colFor(c);
   if (!col) return c.json({ error: "not found" }, 404);
   if (!col.max_supply) return c.json({ error: "an edition collection is required" }, 400);
-  const { admin, expires, signature } = (await c.req.json().catch(() => null)) ?? {};
-  const now = nowSec();
-  if (!isPubkey(admin) || !Number.isSafeInteger(expires) || expires <= now || expires > now + 300 ||
-      typeof signature !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(signature)) {
-    return c.json({ error: "expected an admin signature expiring within five minutes" }, 400);
-  }
-  if (!nacl.sign.detached.verify(shuffleMessage(config.cluster, col.registry, expires),
-      Buffer.from(signature, "base64"), new PublicKey(admin).toBytes())) {
-    return c.json({ error: "invalid shuffle signature" }, 403);
-  }
-  const registry = registryOf(new PublicKey(col.core_collection));
-  if (registry.toBase58() !== col.registry) return c.json({ error: "registry mismatch" }, 409);
-  const chain = await fetchRegistry(registry, "finalized");
-  if (chain.admin !== admin) return c.json({ error: "registry admin signature required" }, 403);
-  if (nowSec() >= expires) return c.json({ error: "shuffle signature expired" }, 400);
+  const auth = await adminAuth(c, col, await c.req.json().catch(() => null),
+    (expires) => shuffleMessage(config.cluster, col.registry, expires));
+  if ("error" in auth) return auth.error;
+  const chain = auth.chain;
   if (chain.maxSupply !== col.max_supply || chain.shuffleCommit !== col.shuffle_commit ||
       !/^[0-9a-f]{64}$/.test(col.shuffle_seed) ||
       createHash("sha256").update(Buffer.from(col.shuffle_seed, "hex")).digest("hex") !== chain.shuffleCommit) {
@@ -303,7 +348,7 @@ app.post("/c/:slug/reserve", async (c) => {
   if (!col) return c.json({ error: "not found" }, 404);
   const body = await c.req.json().catch(() => ({}));
   if (!isPubkey(body.wallet) || !isPubkey(body.burner)) return c.json({ error: "wallet and burner must be base58 pubkeys" }, 400);
-  if (config.bannedWallets.has(body.wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
+  if (bannedFrom(col.slug, body.wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
   const phaseId = body.phaseId !== undefined && body.phaseId !== null ? Number(body.phaseId) : null;
   if (phaseId !== null && (!Number.isInteger(phaseId) || phaseId < 0 || phaseId > 255)) {
     return c.json({ error: "phaseId must be an integer 0..255" }, 400);
@@ -481,7 +526,7 @@ app.post("/single/mint", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const { wallet, burner, inscriptionSig, metaSig, asset, name } = body ?? {};
   if (!isPubkey(wallet) || !isPubkey(burner) || !isPubkey(asset)) return c.json({ error: "wallet, burner, asset must be base58 pubkeys" }, 400);
-  if (config.bannedWallets.has(wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
+  if (bannedFrom(col.slug, wallet)) return c.json({ error: BANNED_MESSAGE }, 403);
   if (!isSig(inscriptionSig) || !isSig(metaSig)) return c.json({ error: "inscriptionSig and metaSig (base58) required" }, 400);
   if (typeof name !== "string" || name.length === 0 || Buffer.byteLength(name) > 80) return c.json({ error: "name must be 1..80 bytes" }, 400);
   const result = await verifySingle(wallet, burner, inscriptionSig, metaSig);
@@ -523,7 +568,9 @@ function parseSpec(b: any, stocks: boolean): { spec: DeploySpec } | { error: str
   const currency = typeof b.currency === "string" && b.currency ? b.currency : "SOL";
   if (!isAllowedCurrency(currency, stocks)) return { error: "currency must be SOL or an allowed mint", code: 400 };
   const price = Number(b.price) || 0;
-  return { spec: { slug, name: b.name, symbol: b.symbol, description: typeof b.description === "string" ? b.description : "", price, royaltyBps: Number(b.royaltyBps) || 0, sequential: !!b.sequential, currency } };
+  const banned = Array.isArray(b.banned) ? b.banned : [];
+  if (banned.length > 10000 || !banned.every(isPubkey)) return { error: "banned must be up to 10000 base58 pubkeys", code: 400 };
+  return { spec: { slug, name: b.name, symbol: b.symbol, description: typeof b.description === "string" ? b.description : "", price, royaltyBps: Number(b.royaltyBps) || 0, sequential: !!b.sequential, currency, banned: [...new Set(banned as string[])] } };
 }
 
 // Decode a request's items: [{ index, name, mime, imageBase64, template }] (the
