@@ -15,7 +15,7 @@ import { config } from "./config.ts";
 import { getCollection, getItem, mirrorPhasePrice, permutationOf } from "./collections.ts";
 import { withConnection } from "./rpcpool.ts";
 import { depositFor, fetchPhases, fetchRegistry, isMinted, type OnChainPhase } from "./program.ts";
-import { evaluatePhase, pickActivePhase } from "./phases.ts";
+import { evaluatePhase, NOT_ELIGIBLE, pickActivePhase } from "./phases.ts";
 
 export class ReserveError extends Error {
   constructor(public status: number, message: string) {
@@ -73,7 +73,7 @@ function checkEligibility(c: CollectionRow, wallet: string): void {
   if (c.start_at && now < c.start_at) throw new ReserveError(403, "mint has not started");
   if (c.end_at && now > c.end_at) throw new ReserveError(403, "mint has ended");
   if (c.allowlist_only && (onAllowlist.get(c.slug, wallet)?.n ?? 0) === 0) {
-    throw new ReserveError(403, "wallet is not on the allowlist");
+    throw new ReserveError(403, NOT_ELIGIBLE);
   }
   if (c.max_per_wallet && (heldInCollection.get(c.slug, wallet)?.n ?? 0) >= c.max_per_wallet) {
     throw new ReserveError(403, `wallet already holds ${c.max_per_wallet} in this collection`);
@@ -143,7 +143,7 @@ export async function reserve(
     throw new ReserveError(409, chosen.reason ?? "phase cannot take a reservation");
   }
   if (!chosen.open || chosen.eligible === false) {
-    throw new ReserveError(403, chosen.reason ?? "wallet is not eligible for this mint phase");
+    throw new ReserveError(403, chosen.reason ?? NOT_ELIGIBLE);
   }
   if (phase.gate === "open") mirrorPhasePrice(c, phase);
   const requiredDeposit = depositFor(phase.price, c.currency_mint);

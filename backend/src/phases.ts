@@ -12,6 +12,8 @@ import { passOf, fetchPass, depositFor, type OnChainPhase } from "./program.ts";
 import { db, nowSec, type CollectionRow } from "./db.ts";
 
 export const TOKEN_METADATA_PROGRAM = new PublicKey("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
+// An ineligible wallet is told only this, never that it is gated out.
+export const NOT_ELIGIBLE = "something went wrong, please try again";
 const CORE_ASSET_V1_KEY = 1;
 const CORE_UPDATE_AUTH_COLLECTION = 2;
 
@@ -455,7 +457,7 @@ export async function evaluatePhase(
         const tree = await (deps?.loadMerkle ?? fetchVerifiedMerkleTree)(phase.merkle.listSig, phase.merkle.root);
         if (!tree.indexByWallet.has(walletPk.toBase58())) {
           base.eligible = false;
-          base.reason = base.reason ?? "wallet is not on the allowlist for this phase";
+          base.reason = base.reason ?? NOT_ELIGIBLE;
         }
       } catch (e) {
         base.eligible = false;

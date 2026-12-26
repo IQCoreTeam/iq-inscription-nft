@@ -33,6 +33,7 @@ import {
   fetchVerifiedMerkleTree,
   findHolderNftAccounts,
   findHolderTokenAccount,
+  NOT_ELIGIBLE,
   pickActivePhase,
   MEMO_PROGRAM,
   phaseNamesMemo,
@@ -207,7 +208,7 @@ app.post("/c/:slug/claim-pass", async (c) => {
     if (phase.gate === "merkle" && phase.merkle) {
       const tree = await fetchVerifiedMerkleTree(phase.merkle.listSig, phase.merkle.root);
       const found = tree.proof(body.wallet);
-      if (!found) return c.json({ error: "wallet is not on the allowlist for this phase" }, 403);
+      if (!found) return c.json({ error: NOT_ELIGIBLE }, 403);
       proof = found;
     }
 
